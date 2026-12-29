@@ -1,5 +1,5 @@
 /**
- * varSearch.js — 变量「在哪里用到 / 替换」（查找引用）
+ * varSearch.js — 查找变量引用及控件文本
  *
  * 现场要解决的问题："这个变量到底有没有用？都在哪儿用？" —— 变量表几百条，
  * 光靠控件清单一个个翻是翻不出来的。这里把引用**一处一处列出来**：
@@ -21,6 +21,7 @@
  * 按结构扫才既准又能定位；自由文本只出现在报警内容和脚本里，那两处单独处理。
  */
 import { project } from '../core/project.js';
+import { splitTextProperty, tr } from '../core/i18n.js';
 import { registry, ACTION_DEFS } from '../widgets/registry.js';
 import { escapeHtml as esc, statusNote, scriptVarPropRe, normAddr } from '../core/utils.js';
 import { showDialog } from './toolbar.js';
@@ -28,6 +29,7 @@ import { attachVarPick } from './varPick.js';
 import { focusWidget, getSelection } from './canvas.js';
 
 const LS_KEY = 'hmi-varsearch-v1';
+const TEXT_PAGE_SIZE = 100;
 
 /** 报警内容里的 {变量} 引用（和 alarmsPanel 同一套取法：不是花括号、不是空白） */
 const RE_REF = /\{([^{}\s]+)\}/g;
@@ -58,11 +60,11 @@ export function rememberSearch(q) {
 /** 上次查的词（+ 上次的匹配方式、上次的替换目标）—— 对话框打开时用 */
 export function lastSearch() {
   const s = loadState();
-  return { q: s.q || '', fuzzy: s.fuzzy !== false, to: s.to || '' };
+  return { q: s.q || '', fuzzy: s.fuzzy !== false, to: s.to || '', widgetText: s.widgetText === true };
 }
 
 /**
- * 绑定快捷键：**Ctrl+F / Cmd+F = 查找变量**（编辑态）。
+ * 绑定快捷键：**Ctrl+F / Cmd+F = 查找**（编辑态）。
  *   有选中的控件而且它绑了变量 → 直接查那个变量（"这个控件用的是哪个变量、还在哪儿用"最顺）；
  *   否则查上次那个词。
  * ⚠ 运行态不响应（`/run` 是给现场看的，没有编辑功能）；焦点在输入框里也照常响应
@@ -81,7 +83,7 @@ export function initVarSearch() {
     // 别的对话框开着（权限管理/PLC 设置…）就别插队，先让用户处理完
     const otherDlg = document.querySelector('#dlgMask:not(.hidden)');
     if (otherDlg) return;
-    openVarSearch(selectedVarName() || '');
+    openVarSearch(lastSearch().widgetText ? '' : selectedVarName());
   });
 }
 
@@ -114,11 +116,11 @@ export function scanVarUsage(query, opt = {}) {
      · 地址不走字符串直比：先用 normAddr 归一化再比，于是 HR2000 / 2000 / %mw2000
        都能对上变量表里的 %MW2000（跟变量表里"地址写法自动统一"是同一套规矩）。 */
   const hitName = (v) => (fuzzy ? String(v.name).toLowerCase().includes(lc) : v.name === q);
+  const queryAddr = addrKey(q);
   const hitAddr = (v) => {
+    if (!queryAddr) return false;
     const a = addrKey(v.address);
-    if (!a) return false;
-    const k = addrKey(q);
-    return k ? (fuzzy ? a.includes(k) : a === k) : false;
+    return !!a && (fuzzy ? a.includes(queryAddr) : a === queryAddr);
   };
   const all = project.variables();
   const matched = [
@@ -128,6 +130,7 @@ export function scanVarUsage(query, opt = {}) {
   const vars = matched.map(({ v, byAddr }) => ({
     name: v.name, type: v.type, address: v.address || '', retain: !!v.retain, byAddr, hits: [],
   }));
+  if (!vars.length) return { q, fuzzy, vars, totalHits: 0 };
   const byName = new Map(vars.map(o => [o.name, o]));
   const has = (name) => byName.has(name);
   /** 只有"精确等于某个匹配到的变量名"才算引用（部分匹配不会把别人的引用算进来） */
@@ -211,6 +214,51 @@ export function scanVarUsage(query, opt = {}) {
   return { q, fuzzy, vars, totalHits };
 }
 
+/** 全工程按控件名称和显示文字查找，每个命中的控件只列一次。 */
+function scanWidgetText(q, fuzzy) {
+  const term = fuzzy ? q.toLowerCase() : q;
+  const matches = value => fuzzy ? value.toLowerCase().includes(term) : value === term;
+  const hits = [];
+  for (const page of project.pages()) {
+    const kind = page.type === 'base' ? '公共底' : page.type === 'popup' ? '弹窗' : '页面';
+    for (const w of page.widgets) {
+      const def = registry.get(w.type);
+      const name = String(w.name ?? '').trim();
+      const matched = findWidgetText(w, def, matches) || (matches(name) ? { field: '控件名称', source: name } : null);
+      if (!matched) continue;
+      const type = def?.title || w.type;
+      hits.push({
+        label: `${kind}「${page.name}」 · ${type}${name ? `「${name}」` : ''}`,
+        ...matched,
+        jump: { pageId: page.id, widgetId: w.id },
+      });
+    }
+  }
+  return { q, hits };
+}
+
+function findWidgetText(w, def, matches) {
+  for (const prop of def?.props || []) {
+    if (!prop?.i18n) continue;
+    const legacyKey = w.type === 'button' && prop.key === 'offText' ? 'text' : prop.defFrom;
+    const value = w.props?.[prop.key] ?? w.props?.[legacyKey];
+    if (typeof value !== 'string' || !value) continue;
+    // CSV 表格的每行单独拆分，下拉选项按声明只查显示文字。
+    const sources = prop.i18n === 'csv'
+      ? value.split(/\r?\n/).flatMap(line => splitTextProperty(line, 'csv'))
+      : splitTextProperty(value, prop.i18n);
+    for (const part of sources) {
+      const source = part.trim();
+      if (!source) continue;
+      const field = prop.label || prop.key;
+      if (matches(source)) return { field, source };
+      const translated = tr(source).trim();
+      if (translated !== source && matches(translated)) return { field, source: translated };
+    }
+  }
+  return null;
+}
+
 /** 引用的中文标签（结果行左边那个小色块） */
 const KIND_CN = {
   bind: '绑定', wave: '波形', action: '动作', alarm: '报警条件',
@@ -219,27 +267,28 @@ const KIND_CN = {
 
 /* ─────────── 对话框 ─────────── */
 
-let cur = null;        // { scan, picked } —— 当前这次搜索 / 选中的替换来源
+let cur = null;        // 当前对话框的范围、结果和选中的替换来源
 
 /** 打开「查找变量 / 替换」对话框。传了 name 就先查它（变量行右键、"用在哪"入口用） */
 export function openVarSearch(name, opts = {}) {
   const st = lastSearch();
   const q0 = String(name || st.q || '');
-  cur = { scan: null, picked: '' };
+  const state = cur = { scan: null, picked: '', widgetText: !name && !opts.focusReplace && st.widgetText, textPage: 0 };
   showDialog({
-    title: '查找变量 · 在哪用到 / 替换',
+    title: '查找 / 替换',
     okText: '关闭',
     wide: true,
     body: `
       <div class="f-row">
-        <span class="f-label">查找变量</span>
-        <input class="f-input mono" id="vsQ" spellcheck="false"
-               placeholder="变量名**或地址**（都能只打一部分：rSpeed / 速度 / MW2000 / %MW2000）；快捷键 Ctrl+F 打开这个框">
-        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;flex:none">
-          <input type="checkbox" id="vsFuzzy" ${st.fuzzy ? 'checked' : ''}><span style="font-size:12px">包含匹配</span></label>
+        <label class="f-label" for="vsQ">查找</label>
+        <input class="f-input mono" id="vsQ" spellcheck="false">
+        <label class="dlg-radio vs-check">
+          <input type="checkbox" id="vsWidgetText" ${state.widgetText ? 'checked' : ''}>控件文本</label>
+        <label class="dlg-radio vs-check">
+          <input type="checkbox" id="vsFuzzy" ${st.fuzzy ? 'checked' : ''}>包含匹配</label>
       </div>
       <div id="vsOut" class="vs-out"></div>
-      <div class="vs-replace">
+      <div id="vsReplace" class="vs-replace">
         <span class="f-label">替换为</span>
         <input class="f-input mono" id="vsTo" spellcheck="false" value="${esc(st.to)}"
                placeholder="点开选一个变量（把上面选中的那条变量的引用全换掉）">
@@ -253,30 +302,70 @@ export function openVarSearch(name, opts = {}) {
 
   const $ = (id) => document.getElementById(id);
   const input = $('vsQ');
-  input.focus();
-  input.select();
-
   /* 替换目标：复用变量选择器（点开看全部候选，打字按名字过滤） */
   attachVarPick($('vsTo'), {
-    list: () => project.variables().map(v => ({ name: v.name, type: v.type, address: v.address })),
+    list: () => project.variables(),
     note: (n) => (n === cur?.picked ? '就是它（同一个变量）' : ''),
   });
 
-  /* 边打边查（250ms 防抖），回车立刻查 */
+  const inputScope = $('vsWidgetText');
+  const fuzzy = $('vsFuzzy');
+  const out = $('vsOut');
+  const replace = $('vsReplace');
+  const applyScope = () => {
+    input.placeholder = state.widgetText ? '控件名称或显示文字' : '变量名称或地址，如 rSpeed、MW2000';
+    replace.classList.toggle('hidden', state.widgetText);
+  };
   const note = () => rememberSearch(input.value);
   let timer = null;
-  const run = () => { cur.scan = scanVarUsage(input.value, { fuzzy: $('vsFuzzy').checked }); paint(); };
+  const run = () => {
+    clearTimeout(timer);
+    if (cur !== state || !input.isConnected || $('dlgMask').classList.contains('hidden')) return;
+    const q = input.value.trim();
+    state.textPage = 0;
+    state.scan = !q ? null : state.widgetText
+      ? scanWidgetText(q, fuzzy.checked)
+      : scanVarUsage(q, { fuzzy: fuzzy.checked });
+    paint();
+    out.scrollTop = 0;
+  };
   input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 250); });
   input.addEventListener('keydown', e => {
-    if (e.key === 'Enter') { e.preventDefault(); clearTimeout(timer); note(); run(); }
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); note(); run(); }
   });
-  input.addEventListener('change', () => note());
-  $('vsFuzzy').addEventListener('change', () => { saveState({ fuzzy: $('vsFuzzy').checked }); run(); });
+  input.addEventListener('change', note);
+  inputScope.addEventListener('change', () => {
+    state.widgetText = inputScope.checked;
+    saveState({ widgetText: state.widgetText });
+    applyScope();
+    run();
+  });
+  fuzzy.addEventListener('change', () => { saveState({ fuzzy: fuzzy.checked }); run(); });
   $('vsGo').addEventListener('click', doReplace);
   $('vsTo').addEventListener('change', () => saveState({ to: $('vsTo').value.trim() }));
 
-  if (q0) { input.value = q0; run(); }
-  else paint();
+  // 文本结果和翻页共用一个点击监听器。
+  out.addEventListener('click', e => {
+    if (!state.widgetText || !state.scan) return;
+    const row = e.target.closest('[data-text-result]');
+    if (row) {
+      const hit = state.scan.hits[Number(row.dataset.textResult)];
+      if (hit) jumpTo(hit, { raw: true });
+      return;
+    }
+    const pager = e.target.closest('[data-text-page]');
+    if (!pager) return;
+    state.textPage = Number(pager.dataset.textPage);
+    paint();
+    out.scrollTop = 0;
+    out.querySelector('button[data-text-result]')?.focus({ preventScroll: true });
+  });
+
+  applyScope();
+  input.value = q0;
+  run();
+  input.focus();
+  input.select();
   if (opts.focusReplace) setTimeout(() => $('vsTo')?.focus(), 60);
 }
 
@@ -284,6 +373,7 @@ export function openVarSearch(name, opts = {}) {
 function paint() {
   const box = document.getElementById('vsOut');
   if (!box) return;
+  if (cur?.widgetText) { paintWidgetText(box); return; }
   const s = cur?.scan;
   if (!s) {
     box.innerHTML = '<div class="vs-empty">打一个变量名（或名字的一部分）开始查 —— <b>直接打地址也行</b>'
@@ -343,15 +433,46 @@ function paint() {
   });
 }
 
+function paintWidgetText(box) {
+  const s = cur.scan;
+  if (!s) {
+    box.innerHTML = '<div class="vs-empty">输入控件名称或显示文字开始查找。</div>';
+    return;
+  }
+  if (!s.hits.length) {
+    box.innerHTML = `<div class="vs-empty">没有找到与「${esc(s.q)}」匹配的控件。</div>`;
+    return;
+  }
+  const from = cur.textPage * TEXT_PAGE_SIZE;
+  const to = Math.min(from + TEXT_PAGE_SIZE, s.hits.length);
+  const rows = s.hits.slice(from, to).map((hit, i) => `
+    <div class="vs-hit vs-text-hit" data-text-result="${from + i}">
+      <span class="vs-tag">${esc(hit.field)}</span>
+      <div class="vs-where">
+        <div class="vs-text-location">${esc(hit.label)}</div>
+        <div class="vs-text-source" title="${esc(hit.source)}">${esc(hit.source)}</div>
+      </div>
+      <button type="button" class="tb-btn sm vs-jump" data-text-result="${from + i}"
+              aria-label="${esc('定位 ' + hit.label)}">定位</button>
+    </div>`).join('');
+  const paging = s.hits.length > TEXT_PAGE_SIZE ? `
+    <div class="vs-text-paging">
+      <button type="button" class="tb-btn sm" data-text-page="${cur.textPage - 1}" ${from ? '' : 'disabled'}>上一页</button>
+      <span>${from + 1}–${to} / ${s.hits.length}</span>
+      <button type="button" class="tb-btn sm" data-text-page="${cur.textPage + 1}" ${to < s.hits.length ? '' : 'disabled'}>下一页</button>
+    </div>` : '';
+  box.innerHTML = `<div class="vs-sum">找到 <b>${s.hits.length}</b> 个控件</div>${paging}${rows}`;
+}
+
 /** 点「定位」：控件 → 跳到那页并选中它；报警 → 打开那条报警；脚本 → 打开那个脚本 */
-function jumpTo(hit) {
+function jumpTo(hit, opts = {}) {
   const j = hit.jump || {};
   closeDialog();
   // 先关对话框再跳（对话框是 #dlgMask，打开报警编辑框会把它顶掉；关了更干净）
   setTimeout(() => {
     if (j.widgetId) {
       project.setCurrentPage(j.pageId);
-      requestAnimationFrame(() => focusWidget(j.widgetId));
+      requestAnimationFrame(() => focusWidget(j.widgetId, opts));
       statusNote(hit.label);
       return;
     }
@@ -371,6 +492,7 @@ function closeDialog() {
 
 /** 全部替换：把选中变量的引用换成「替换为」里那个（一步撤销） */
 function doReplace() {
+  if (cur?.widgetText) return;
   const from = cur?.picked;
   const to = document.getElementById('vsTo')?.value.trim();
   if (!from) return alert('先在上面选一个要替换的变量');

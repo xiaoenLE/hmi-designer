@@ -187,8 +187,14 @@ export function initVarsPanel() {
   // 变量表（名称/类型/地址）一变就把映射重新下发给后端。
   // 以前只在「进运行态」和「连 PLC」时下发：连着 PLC 改地址、加变量都不生效，
   // 后端照旧按老地址读写，改了像没改 —— 现场最难查的一类问题。
-  bus.on('project:changed', () => {
-    if (backend.expectsServer()) backend.syncVarTable(project.variables());
+  let syncRequested = false;
+  bus.on('project:changed', change => {
+    if (change?.canvas === false && change?.variables === false) return;
+    if ((change?.variables !== false || !syncRequested) && backend.expectsServer()) {
+      syncRequested = true;
+      backend.syncVarTable(project.variables());
+    }
+    if (change?.variables === false) return;
     // ⚠ 变量表**没变**就别整表重绘：拖控件、改属性、点选都会发 project:changed，
     //   1000 个变量时整表重绘要 70~140ms，拖一下画布就像幻灯片（实测过）。
     const fp = varFingerprint();
@@ -220,16 +226,20 @@ export function initVarsPanel() {
     fi.click();
   });
 
-  bus.on('project:changed', render);
+  bus.on('project:replaced', () => { lastFp = varFingerprint(); render(); });
   // 换了协议（Modbus TCP ↔ TS600 TCP ↔ OPC UA）→ 地址提示/占位、「从 OPC UA 导入…」按钮、
   // 「写法不匹配」的判定都要跟着换，变量表指纹没变，光靠 project:changed 是不会重画的。
   bus.on('plc:protocol', render);
   // 后端推来的设备状态（含「写法不匹配 → 当内部变量」的名单）→ 变灰字标注，变了才重绘
   bus.on('plc:status', st => { if (syncInternalNotes(st)) render(); });
   syncInternalNotes(backend._plcStatus);
+  lastFp = varFingerprint();
   render();
 }
 
+const VAR_ROW_HEIGHT = 29;
+// 中等规模的表直接用原生滚动，避免 WebView2 一边滚动一边修改表格占位行。
+const VAR_WINDOW_THRESHOLD = 768;
 /** 字符串默认占多少个字符（2 字符 1 个寄存器）；数组默认几个元素 */
 const STR_LEN_DEFAULT = 10;
 const ARR_LEN_DEFAULT = 10;
@@ -238,10 +248,10 @@ let lastFp = '';                  // 上一次画出来的变量表指纹（没�
 /** 欠着的"跳过去"：面板不在当前页签时跳不了，先记着名字，切到变量页签再跳（见 initVarsPanel） */
 let pendingJump = '';
 
-/** 变量表指纹：名称/类型/地址/长度/初值/保持 任一变了才需要重绘（**搜索词**变了也要重画） */
+/** 变量表的可见字段变了才重绘。搜索和排序各自刷新。 */
 function varFingerprint() {
-  return `q:${filterText}\u0003` + project.variables()
-    .map(v => `${v.name}\u0001${v.type}\u0001${v.address || ''}\u0001${v.len || 0}\u0001${v.value}\u0001${v.retain ? 1 : 0}`)
+  return project.variables()
+    .map(v => `${v.name}\u0001${v.type}\u0001${v.address || ''}\u0001${v.len || 0}\u0001${v.retain ? 1 : 0}`)
     .join('\u0002');
 }
 function autoLen(v) {
@@ -297,13 +307,24 @@ function buildDisplayList(vars, forceOpen = false) {
     const m = /^([^.[\]\s]+)\./.exec(String(v.name || ''));
     return m ? m[1] : '';
   };
+  const arrayRoots = new Map();
   const arrGroups = new Map();
-  vars.forEach(v => {
+  const prefixes = new Map();
+  const groupsByPrefix = new Map();
+  for (const v of vars) {
     const b = arrBase(v);
-    if (!b) return;
-    if (!arrGroups.has(b)) arrGroups.set(b, []);
-    arrGroups.get(b).push(v);
-  });
+    if (b) {
+      arrayRoots.set(v, b);
+      if (!arrGroups.has(b)) arrGroups.set(b, []);
+      arrGroups.get(b).push(v);
+    }
+    const p = prefixOf(v);
+    if (p) {
+      prefixes.set(v, p);
+      if (!groupsByPrefix.has(p)) groupsByPrefix.set(p, []);
+      groupsByPrefix.get(p).push(v);
+    }
+  }
   /** 折叠组的说明文字。
    *  一维：`real ×13（arrw[1] … arrw[13]）`（照旧）；
    *  二维/多维：名字太长（`Hr断线故障数据[1,1] … Hr断线故障数据[3,6]` 在窄面板里挤成一团），
@@ -315,21 +336,17 @@ function buildDisplayList(vars, forceOpen = false) {
       ? `${f.type || ''} ×${list.length}（${idx(f)} … ${idx(l)}）`
       : `${f.type || ''} ×${list.length}（${f.name || ''} … ${l.name || ''}）`;
   };
-  // 前缀下至少 2 条才值得收一层（只剩一条还套个表头反而碍事）
-  const preCount = new Map();
-  vars.forEach(v => { const p = prefixOf(v); if (p) preCount.set(p, (preCount.get(p) || 0) + 1); });
-  const grouped = v => { const p = prefixOf(v); return p && preCount.get(p) >= 2 ? p : ''; };
-
   /** 一串变量 → 显示项：连续的同组数组元素收成一行表头，其余照原样 */
   const members = (list, depth) => {
     const out = [];
     const done = new Set();
     list.forEach(v => {
-      const b = arrBase(v);
+      const b = arrayRoots.get(v);
       if (!b) { out.push({ kind: 'var', v, depth }); return; }
       if (done.has(b)) return;
       done.add(b);
-      const mine = (arrGroups.get(b) || [v]).filter(x => list.includes(x));
+      // 同一数组的元素共享前缀，因此组内只需要读已经收集好的成员。
+      const mine = arrGroups.get(b);
       const key = 'a:' + b;
       const open = forceOpen || openGroups.has(key);   // 搜索时全摊开（见 render）
       out.push({
@@ -345,11 +362,11 @@ function buildDisplayList(vars, forceOpen = false) {
   const donePre = new Set();
   const doneTopArr = new Set();      // 顶层的数组元素组：同一个 base 只出一行表头
   vars.forEach(v => {
-    const p = grouped(v);
-    if (p) {
+    const p = prefixes.get(v);
+    const list = groupsByPrefix.get(p);
+    if (list?.length >= 2) {
       if (donePre.has(p)) return;                    // 这一组的成员已跟着表头画过了
       donePre.add(p);
-      const list = vars.filter(x => grouped(x) === p);
       const key = 'p:' + p;
       const open = forceOpen || openGroups.has(key);
       out.push({
@@ -359,7 +376,7 @@ function buildDisplayList(vars, forceOpen = false) {
       if (open) out.push(...members(list, 1));
       return;
     }
-    const b = arrBase(v);
+    const b = arrayRoots.get(v);
     if (!b) { out.push({ kind: 'var', v, depth: 0 }); return; }
     // 不在前缀组里的数组元素（名字里没有点的，比如从 OPC UA 导入的「串1[1]…串1[8]」）：
     // 同一个数组**收成一行**（×N），展开后元素缩进一格。
@@ -367,7 +384,7 @@ function buildDisplayList(vars, forceOpen = false) {
     //   看着像"没折叠也没缩进"（中文名导入时最明显：名字里没有点，正好走这一支）。
     if (doneTopArr.has(b)) return;
     doneTopArr.add(b);
-    const mine = (arrGroups.get(b) || [v]).filter(x => !grouped(x));
+    const mine = arrGroups.get(b);
     const key = 'a:' + b;
     const open = forceOpen || openGroups.has(key);
     out.push({
@@ -458,29 +475,27 @@ function typeRank(t) {
 }
 /** 地址排序的键：先按区域（线圈 / 离散输入 / 保持寄存器 / 输入寄存器），再按协议偏移、位号。
  *  空地址（内部变量）和解析不了的排最后 —— 它们本来就没有"协议位置"。 */
-function addrKey(v) {
+function addrKey(v, profile) {
   const txt = String(v.address || '').trim();
   if (!txt) return [9, 0, -1];
   try {
-    const a = parseAddr(txt, v.type || '', profileForProtocol(panelProto()));
+    const a = parseAddr(txt, v.type || '', profile);
     const rank = { coil: 0, discrete: 1, holding: 2, input_reg: 3 };
     return [rank[a.area] ?? 8, a.offset || 0, a.bit ?? -1];
   } catch { return [9, 0, -1]; }
 }
 function sortVars(vars) {
   if (!sortKey) return vars;
-  const cmp = (x, y) => {
-    if (sortKey === 'name') return zhColl.compare(String(x.name || ''), String(y.name || ''));
-    if (sortKey === 'type') return typeRank(x.type) - typeRank(y.type)
-      || zhColl.compare(String(x.type || ''), String(y.type || ''));
-    const a = addrKey(x), b = addrKey(y);
-    return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
-  };
-  // 稳定排序：同键按原顺序；降序只反转比较结果，同键的相对顺序不变
-  return vars.map((v, i) => [v, i]).sort((p, q) => {
-    const c = cmp(p[0], q[0]);
-    return c ? c * sortDir : p[1] - q[1];
-  }).map(p => p[0]);
+  if (sortKey === 'addr') {
+    const profile = profileForProtocol(panelProto());
+    // 每个地址只解析一次，等键保留原始顺序。
+    return vars.map(v => ({ v, key: addrKey(v, profile) })).sort(({ key: a }, { key: b }) =>
+      (a[0] - b[0] || a[1] - b[1] || a[2] - b[2]) * sortDir).map(({ v }) => v);
+  }
+  const cmp = sortKey === 'name'
+    ? (a, b) => zhColl.compare(a.name || '', b.name || '')
+    : (a, b) => typeRank(a.type) - typeRank(b.type) || zhColl.compare(a.type || '', b.type || '');
+  return [...vars].sort((a, b) => cmp(a, b) * sortDir);
 }
 /** 点了表头：升序 → 降序 → 取消 */
 function toggleSort(key) {
@@ -516,10 +531,8 @@ function render() {
   if (!box) return;
   syncInternalNotes(backend._plcStatus);   // 「写法不匹配 → 内部变量」名单（后端推的，重绘时先对齐）
   const vars = currentVars();
-  lastFp = varFingerprint();      // 记下这次画的是哪一版（下次指纹一样就跳过重绘）
   // 勾选状态按名字记（重绘后还在）；变量被删掉的从选择里剔掉
-  const names = new Set(project.variables().map(v => v.name));
-  [...selVars].forEach(n => { if (!names.has(n)) selVars.delete(n); });
+  for (const n of selVars) { if (!project.getVariable(n)) selVars.delete(n); }
   if (!vl) buildTable(box);
   syncSortHead(box);              // 表头 ▲/▼ 跟当前排序状态对齐
   syncAddressHelp(box);
@@ -531,7 +544,7 @@ function render() {
   if (cnt) cnt.textContent = filterText ? ` (${vars.length}/${project.variables().length})` : (project.variables().length ? ` (${project.variables().length})` : '');
 }
 
-/** 表头 + 提示只建一次；行由 vl 按窗口渲染（上万行也一样快）
+/** 表头只建一次；超出整表渲染范围才按可视窗口生成行。
  *
  *  列：勾选 / 名称 / 类型 / 地址（+ 字长提示或字符串长度）/ 保持 —— **共 5 列**。
  *  为什么这么排：面板默认只有 300px 宽，7 列时「地址」会被挤成一条缝（实测截图里只剩个 "%"）。
@@ -541,7 +554,7 @@ function render() {
  */
 function buildTable(box) {
   box.innerHTML = `
-    <table class="vt vartbl">
+    <table class="vt vartbl" style="--var-row-height:${VAR_ROW_HEIGHT}px">
       <!-- 列宽写在这里（见 initColResize）：用户拖过表头边界之后，这 5 个 <col> 上就有宽度了 -->
       <colgroup>${Array.from({ length: 5 }, () => '<col>').join('')}</colgroup>
       <thead><tr>
@@ -565,7 +578,10 @@ function buildTable(box) {
   vl = createVList({
     scroller: box.closest('.panel-body') || box.parentElement,
     host: box.querySelector('#varRows'),
-    rowH: 28,
+    rowH: VAR_ROW_HEIGHT,
+    minForWindow: VAR_WINDOW_THRESHOLD,
+    fixedRowHeight: true,
+    buffer: 10,
     keyOf: it => (it.kind === 'group' ? `g:${it.key}` : it.v.name),
     // 表格里的占位也得是 <tr>，否则撑不起来
     makePad: h => {
@@ -610,7 +626,7 @@ function syncAddressHelp(box) {
 /** 滚到某个变量那一行，并把它的**名称格聚焦 + 全选**（新建变量后直接用，见 initVarsPanel）。
  *
  *  ⚠ 三件事都要做到，少一件现场就会觉得"没反应"：
- *    ① 列表是**窗口化渲染**的（上百个变量时只画可视区那几十行）—— 没滚过去，那一行**根本不存在**
+ *    ① 长列表是**窗口化渲染**的 —— 没滚过去，那一行**根本不存在**
  *       DOM 里，光靠 focus() 是找不到元素的；所以先 vl.scrollToKey() 把窗口换过去；
  *    ② 聚焦之后**补几次**：换数据会让窗口化列表把这几十行 DOM 整片重建，刚聚焦的那个 input
  *       被换掉，焦点就掉回 body 了（实测：不补的话十有八九是"跳过去了但没聚焦"）。
@@ -628,7 +644,7 @@ function jumpToVar(name, tries = 0) {
   if (inp) {
     tr.classList.add('vt-flash');                          // 闪一下：几百行里一眼看到是它
     setTimeout(() => tr.classList.remove('vt-flash'), 1300);
-    inp.focus();
+    inp.focus({ preventScroll: true });
     inp.select?.();
   }
   if (tries < 4) setTimeout(() => {
@@ -660,8 +676,7 @@ function updateDelBtn() {
 }
 /** 当前勾选的变量里，哪些是数组类型 */
 function selectedArrayVars() {
-  const vars = project.variables();
-  return [...selVars].filter(n => isArrayType(vars.find(v => v.name === n)?.type));
+  return [...selVars].filter(n => isArrayType(project.getVariable(n)?.type));
 }
 
 /** 把勾选的数组变量展开成单个标量变量（arrw → arrw[1]…arrw[N]） */
@@ -671,9 +686,8 @@ function expandSelectedArrays() { expandArrayVars(selectedArrayVars()); }
 export function expandArrayVars(names) {
   const arrs = (names || []).filter(Boolean);
   if (!arrs.length) return;
-  const vars = project.variables();
   const lines = arrs.map(n => {
-    const v = vars.find(x => x.name === n);
+    const v = project.getVariable(n);
     const refs = project.variableRefs(n);
     return `　${n}（${v.type}，${arrayLenOf(v, ARR_LEN_DEFAULT)} 个）${refs ? ` —— 被 ${refs} 处引用` : ''}`;
   });
@@ -734,7 +748,7 @@ function buildRow(v, depth = 0) {
     <td class="vt-sel"><input type="checkbox" data-k="sel" ${selVars.has(name) ? 'checked' : ''}></td>
     <td class="vt-in"><input data-k="name" class="mono" value="${esc(name)}" title="${esc(name)}"></td>
     <td><select data-k="type">${typeOptions(v.type)}</select></td>
-    <td class="vt-addr">
+    <td class="vt-addr"><div class="vt-addr-fields">
       ${prefixSelectHtml({ proto })}
       <input data-k="address" class="mono" placeholder="${esc(ph)}" value="${esc(v.address)}"
           data-vtype="${esc(v.type)}" data-ua="${ua ? '1' : ''}"
@@ -752,7 +766,7 @@ function buildRow(v, depth = 0) {
         //   有地址的变量不显示 —— 窄面板里那 20px 得留给地址本身（`%MW5426` 刚好被挤没了），
         //   占几个字在地址的悬停提示里写着（见 addrTitle）。
         : (internal ? `<span class="vt-auto" title="由类型决定：${v.type} = ${auto} 个字">${auto} 字</span>` : '')}
-    </td>
+    </div></td>
     <td class="vt-keep"><input type="checkbox" data-k="retain" ${v.retain ? 'checked' : ''}
           ${internal ? '' : 'disabled'}
           title="${internal

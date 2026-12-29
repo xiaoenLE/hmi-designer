@@ -10,12 +10,13 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { installPageShim, installNodeFetchPatch } from './_wsfetch.mjs';
 const req = createRequire('C:/Users/Administrator/.workbuddy/binaries/node/workspace/');
 const { chromium } = req('playwright-core');
 const EXE = 'C:/Users/Administrator/AppData/Local/ms-playwright/chromium-1234/chrome-win64/chrome.exe';
 const PY = 'C:/Users/Administrator/AppData/Local/Programs/Python/Python310/python.exe';
-const ROOT = 'C:/Users/Administrator/Desktop/hmi/hmi-designer-v2';
+const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 const results = [];
@@ -269,8 +270,9 @@ ok('运行页右键被拦掉（浏览器原生菜单不弹），且不弹语言�
 /* ── 8. 手机/触摸屏长按：浏览器补的 contextmenu 同样被拦掉，手机会弹的「选字/复制」气泡不出现 ── */
 const holdPrevented = await run.evaluate(() => window.__t.touchHold(420, 320));
 await run.waitForTimeout(250);
-ok('触摸屏长按 0.7 秒 → 不弹我们的菜单，浏览器补的 contextmenu 被拦掉',
-  holdPrevented === true && !(await isMenuOpen()), JSON.stringify({ holdPrevented }));
+ok('触摸屏长按 0.7 秒：不弹语言或应用菜单，浏览器补的 contextmenu 被拦掉',
+  holdPrevented === true && !(await isMenuOpen()) && await run.locator('#ctxMenu').isHidden(),
+  JSON.stringify({ holdPrevented }));
 
 /* ── 9. 手机 / 触摸屏没有键盘 → **双指轻点画面**弹语言菜单 ── */
 await run.evaluate(() => window.__t.singleTap(520, 380));

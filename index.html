@@ -194,8 +194,7 @@
           <div id="varTable"></div>
           <div class="pane-actions">
             <button id="btnAddVar" class="tb-btn">＋ 添加变量</button>
-            <button id="btnFindVar" class="tb-btn" title="查找变量（Ctrl+F）：它在哪些地方被用到（控件绑定 / 波形通道 / 动作 / 报警条件与内容 / 脚本），一处一行、点「定位」直接跳过去；还能把引用整体替换成另一个变量。
-下次打开会把上次查的那个词填回去、结果自动重跑。">🔍 查找/替换…</button>
+            <button id="btnFindVar" class="tb-btn" title="Ctrl+F 打开查找。可查变量引用，也可勾选「控件文本」查名称或显示文字">🔍 查找/替换…</button>
             <button id="btnImportVars" class="tb-btn" title="从 CSV 导入：名称,类型,地址,长度,初始值；同名更新">导入 CSV</button>
             <button id="btnOpcImport" class="tb-btn" hidden title="导入 CODESYS 符号配置 XML，或浏览 OPC UA 服务器节点">从 OPC UA 导入…</button>
             <button id="btnExportVars" class="tb-btn" title="导出全部变量为 CSV（Excel 可直接打开）">导出 CSV</button>
@@ -553,73 +552,39 @@ CODESYS 的 OPC UA 里数组元素本身就是独立节点（…GVL.arrw[1] 能�
   </div>
 </div>
 
-<!-- ══════════ 启动自检（内联普通脚本：模块被浏览器拦下时它照样执行）══════════ -->
-<div id="bootHint" class="hidden"></div>
+<!-- ══════════ 启动提示 ══════════ -->
+<div id="bootHint" class="hidden" role="alert"></div>
 <script>
 (function () {
   var box = document.getElementById('bootHint');
   function show(title, lines) {
-    box.innerHTML = '<b>' + title + '</b>'
-      + lines.map(function (l) { return '<div>' + l + '</div>'; }).join('');
+    var heading = document.createElement('b');
+    heading.textContent = title;
+    box.replaceChildren(heading);
+    lines.forEach(function (line) {
+      var div = document.createElement('div');
+      div.textContent = line;
+      box.appendChild(div);
+    });
     box.classList.remove('hidden');
   }
-  window.__bootError = null;
-  window.__bootErrors = [];
-  var MAX_RETRY = 2;
-  var retrying = false;
-  function retryBoot() {
-    if (retrying) return;
-    var tries = parseInt(sessionStorage.getItem('hmi-boot-retry') || '0', 10);
-    if (tries >= MAX_RETRY) return;
-    retrying = true;
-    sessionStorage.setItem('hmi-boot-retry', String(tries + 1));
-    location.reload();
-  }
-  window.addEventListener('error', function (e) {
-    if (window.app) return;
-    if (e && e.message) window.__bootError = e.message;
-    window.__bootErrors.push({
-      msg: e && e.message || '',
-      file: e && e.filename || '',
-      line: e && e.lineno || 0, col: e && e.colno || 0,
-      tag: e && e.target && e.target.tagName || '',
-      src: e && e.target && e.target.src || ''
-    });
-    // main.js（ES module）偶发加载失败（尤其 pywebview/WebView2）→ 立即重载一次
-    if (e && e.target && e.target.tagName === 'SCRIPT' && /\/js\/main\.js(\?|$)/.test(e.target.src || '')) {
-      retryBoot();
-    }
-  }, true);
-  window.addEventListener('unhandledrejection', function (e) {
-    window.__bootErrors.push({ msg: 'rejection: ' + (e && e.reason && (e.reason.message || String(e.reason)) || '') });
-  });
 
-  // 1) 双击 index.html 打开：浏览器禁止 file:// 页面加载 ES 模块（js/*.js 全部被拦）
   if (location.protocol === 'file:') {
-    show('请通过服务打开，不要直接双击 index.html', [
-      '浏览器禁止 file:// 页面加载 ES 模块（js/*.js），所以界面不会启动。',
-      '解决：双击工程目录里的 <b>start_server.bat</b>，然后访问 <b>http://127.0.0.1:8866/</b>',
-      '（命令行也行：<code>python server/server.py</code>）'
+    show('请通过服务打开页面', [
+      '双击工程目录里的 start_server.bat，然后访问 http://127.0.0.1:8866/'
     ]);
     return;
   }
 
-  // 2) 其它原因没启动（常见：浏览器缓存了旧页面导致新老文件不匹配）
-  setTimeout(function () {
-    if (window.app) { sessionStorage.removeItem('hmi-boot-retry'); return; }
-    if (!box.classList.contains('hidden')) return;   // main.js 已显示提示（如"服务器上还没有工程"）
-    var tries = parseInt(sessionStorage.getItem('hmi-boot-retry') || '0', 10);
-    if (tries < MAX_RETRY) { retryBoot(); return; }
-    sessionStorage.removeItem('hmi-boot-retry');
-    show('界面没能启动', [
-      '请按 <b>Ctrl+F5</b> 强制刷新（多半是浏览器缓存了旧版本的页面）。',
-      '仍不行：确认服务是从本工程目录启动的（双击 start_server.bat）。',
-      window.__bootError ? '错误信息：' + window.__bootError : '按 F12 打开控制台可看到具体错误。'
+  // 工程读取和 WebSocket 会话建立可能耗时较长。只报告入口模块实际抛出的错误。
+  import('./js/main.js').catch(function (error) {
+    console.error('[boot] 启动失败', error);
+    show('界面启动失败', [
+      '请刷新页面重试。若问题持续，请打开浏览器控制台查看加载错误。',
+      error && error.message ? error.message : String(error)
     ]);
-  }, 4000);
+  });
 })();
 </script>
-
-<script type="module" src="js/main.js"></script>
 </body>
 </html>

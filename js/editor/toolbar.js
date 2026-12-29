@@ -23,41 +23,39 @@ function resetVarStore() {
   try { varStore.resetFrom(project.variables()); } catch (e) { console.warn('[project] 重置变量值失败', e); }
 }
 
-/**
- * 保存工程为文件（工具栏「保存」和 Ctrl+S 共用）。
- * 有当前文件就**写回同一个文件**，没有（新工程/浏览器不支持）就先问存哪。
- * 弹窗只在「第一次保存 / 另存为 / 不支持覆盖只能下载」时出现 —— 之后直接写文件，
- * 只在状态栏给一行「已保存：xxx.LE（时间）」，不再每次都弹（用户要求）。
- */
-let downloadTold = false;      // 「这台浏览器只能下载」这件事只说一次
+/** 工程菜单和 Ctrl+S 共用保存流程。同一时间只处理一次保存或导出。 */
+let savingProject = false;
 export async function saveToFile(asNew = false) {
+  if (savingProject) return null;
+  savingProject = true;
   let res;
   try {
     res = asNew ? await storage.saveAs() : await storage.save();
   } catch (e) {
-    if (e && e.name === 'AbortError') return null;      // 用户在系统「另存为」里点了取消
+    if (e && e.name === 'AbortError') return null;
     showDialog({ title: '保存失败', okText: '好', body: `<div class="dlg-hint">${esc(e?.message || String(e))}</div>` });
     return null;
+  } finally {
+    savingProject = false;
   }
-  // 桌面窗口（exe）走的是 Python 那个原生保存框：用户点取消时回的是 cancelled，不是异常
-  if (res?.cancelled) return null;
+  if (!res || res.cancelled) return null;
+
   const st = document.getElementById('stSave');
   const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  if (res.cached || res.download) {
+    if (st) {
+      const message = res.cached ? '已保存到浏览器' : '已发起下载';
+      st.textContent = `${message}：${res.name}（${time}）`;
+    }
+    return res;
+  }
   if (st) st.textContent = `已保存：${res.name}（${time}）`;
-
-  // 写回原文件 → 静默（状态栏已经给了反馈）；「另存为」和第一次保存/退回下载才弹窗说清楚
-  const quiet = res.inPlace || (res.download && downloadTold && !asNew);
-  if (res.download) downloadTold = true;
-  if (quiet) return res;
+  if (res.inPlace) return res;
 
   const meta = project.data.meta || {};
   const widgets = project.pages().reduce((n, p) => n + (p.widgets?.length || 0), 0);
   const kb = Math.max(1, Math.round(JSON.stringify(project.data).length / 1024));
-  const where = res.path
-    ? `<b style="font-family:var(--mono)">${esc(res.path)}</b>`       // 桌面窗口：Python 保存框给了完整路径
-    : res.download
-      ? '浏览器不支持直接覆盖原文件，这次是<b>下载</b>了一份（在下载目录里；想做到「保存=覆盖同一个文件」，请用 Chrome/Edge 访问 http://127.0.0.1:8866 或 https）'
-      : '你刚选的文件';
+  const where = res.path ? `<b style="font-family:var(--mono)">${esc(res.path)}</b>` : '你刚选的文件';
   const plc = projectPlc();
   showDialog({
     title: asNew ? '已另存为' : '已保存工程',
@@ -84,18 +82,17 @@ export function showSaveInfo() {
     title: '自动保存存在哪？',
     okText: '知道了',
     body: `
-      <div class="dlg-hint">自动保存是<b>存在你这台设备的浏览器里</b>（网页的「站点数据」localStorage），
-      不是磁盘上的一个文件，也不在服务器上。</div>
+      <div class="dlg-hint">自动保存是<b>存在你这台设备的浏览器里</b>（网站的 IndexedDB 存储）。</div>
       <div class="f-row"><span class="f-label">站点</span><span style="font-size:12px;font-family:var(--mono)">${esc(i.origin)}</span></div>
       <div class="f-row"><span class="f-label">存储键</span><span style="font-size:12px;font-family:var(--mono)">${esc(i.key)}</span></div>
-      <div class="f-row"><span class="f-label">当前体积</span><span style="font-size:12px">${i.mb} MB（浏览器上限约 ${i.limitMb} MB，图片多的工程要留意）</span></div>
+      <div class="f-row"><span class="f-label">当前体积</span><span style="font-size:12px">${i.mb} MB（单份工程上限 ${i.limitMb} MB）</span></div>
       <div class="f-row"><span class="f-label">上次写入</span><span style="font-size:12px">${at}</span></div>
       <div class="f-row"><span class="f-label">上一份备份</span><span style="font-size:12px">${i.backup ? `「${esc(i.backup.name)}」（${i.backup.pages} 页 · ${i.backup.vars} 个变量），键 ${esc(i.backupKey)}` : '暂时没有'}</span></div>
       <div class="dlg-hint" style="margin-top:8px;line-height:1.8">
         ⚠ 它只属于<b>这台设备的这个浏览器</b>：换浏览器（Chrome↔Edge）、换端口、
         用 <code>127.0.0.1</code> 和用局域网 IP 打开，都是各自一份；
         清浏览数据 / 无痕窗口打开就没有了。<br>
-        要真正留档、发给别人、或者换台机器接着编：用「工程 ▾ → 保存」（写 .LE 文件；老工程 .json 也照样打得开）
+        要真正留档、发给别人、或者换台机器接着编：用「工程 ▾ → 另存为」或「下载工程文件」（导出 .LE 文件）
         或「工程 ▾ → 存到服务器」（写到 server/data/hmi_project.LE）。<br>
         ✅ 另外两样<b>不看浏览器</b>：<b>面板布局</b>存在<b>工程里</b>（跟「保存 / 存到服务器」一起走）；
         <b>报警记录</b>存在<b>服务器</b>上（<code>server/data/alarm_history.json</code>，环形上限 5MB）——
@@ -318,12 +315,17 @@ export function openProjectMenu() {
   const btn = document.getElementById('btnProjMenu');
   const r = btn.getBoundingClientRect();
   const info = storage.backupInfo();
+  const canSaveFile = storage.canSaveInPlace();
   openAt(r.left, r.bottom + 4, [
     { header: '工程文件' },
     { label: '新建工程…', icon: 'add', onClick: openNewProjectDialog },
     { label: '打开本地工程…', icon: 'folder', onClick: openProjectFile },
-    { label: '保存到本地', icon: 'save', key: 'Ctrl+S', description: '写入当前工程文件，首次保存时选择位置。', onClick: () => saveToFile() },
-    { label: '另存为…', icon: 'save', description: '将当前工程保存为新的文件。', onClick: () => saveToFile(true) },
+    { label: canSaveFile ? '保存到本地' : '保存到浏览器', icon: 'save', key: 'Ctrl+S',
+      description: canSaveFile ? '写入当前工程文件，首次保存时选择位置。' : '立即保存到此浏览器，刷新后可继续编辑。',
+      onClick: () => saveToFile() },
+    { label: canSaveFile ? '另存为…' : '下载工程文件…', icon: 'save',
+      description: canSaveFile ? '将当前工程保存为新的文件。' : '下载一份 .LE 工程文件。',
+      onClick: () => saveToFile(true) },
     { label: '保存到服务器', icon: 'server', description: '更新服务器上的工程，供运行画面读取。', onClick: serverSave },
     { label: '读取服务器工程…', icon: 'server', description: '将服务器保存的工程载入编辑器。', onClick: serverLoad },
     ...(info ? [{ label: '恢复上一个工程', icon: 'history', description: '恢复本机保留的上一份工程。', onClick: restorePrevProject }] : []),
@@ -428,12 +430,16 @@ async function serverLoad() {
 }
 
 /** 恢复上一个被替换掉的工程 */
-function restorePrevProject() {
+async function restorePrevProject() {
   if (!confirm('用备份把当前工程换掉？（当前这份也会留一份备份）')) return;
-  const data = storage.restoreBackup();
-  if (!data) return alert('没有可恢复的备份');
-  resetVarStore();
-  alert(`已恢复「${data.meta?.name || '未命名工程'}」`);
+  try {
+    const data = await storage.restoreBackup();
+    if (!data) return alert('没有可恢复的备份');
+    resetVarStore();
+    alert(`已恢复「${data.meta?.name || '未命名工程'}」`);
+  } catch (e) {
+    alert('恢复工程失败：' + (e?.message || e));
+  }
 }
 
 /**
@@ -1365,7 +1371,7 @@ export function initToolbar() {
     const n = nameInput.value.trim() || '未命名工程';
     nameInput.value = n;
     project.data.meta.name = n;
-    project.commit('改工程名');
+    project.commit('改工程名', { variables: false, canvas: false });
     refreshProjName();
   });
   nameInput.addEventListener('keydown', e => { if (e.key === 'Enter') nameInput.blur(); });
@@ -1387,13 +1393,23 @@ export function initToolbar() {
   /* 全局快捷键 */
   document.addEventListener('keydown', e => {
     if (document.getElementById('runtimeRoot').classList.contains('hidden') === false) return;
-    const tag = document.activeElement?.tagName;
-    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); history.undo(); }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); history.redo(); }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveToFile(); }
+    const mod = e.ctrlKey || e.metaKey;
+    const key = e.key.toLowerCase();
+    const field = document.activeElement;
+    const editingField = field?.matches('input, select, textarea');
+    if (mod && key === 's') {
+      if (e.defaultPrevented) return;  // 脚本编辑器已处理自己的保存快捷键
+      e.preventDefault();
+      if (e.repeat || e.isComposing || !document.getElementById('dlgMask').classList.contains('hidden')) return;
+      if (editingField) field.blur();  // 保存前提交仍在输入框中的属性
+      saveToFile();
+      return;
+    }
+    if (editingField) return;
+    if (mod && key === 'z') { e.preventDefault(); history.undo(); }
+    if (mod && key === 'y') { e.preventDefault(); history.redo(); }
     // Ctrl+D 直接再复制一份；Ctrl+Shift+D 打开「多重复制」对话框
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+    if (mod && key === 'd') {
       e.preventDefault();                       // 否则 Chrome 会弹"添加书签"
       if (e.shiftKey) openDuplicateDialog();
       else if (!duplicateOnce()) alert('先选中要复制的控件（可框选多个）');

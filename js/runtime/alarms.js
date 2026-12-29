@@ -43,7 +43,7 @@ export const compareAlarmPriority = (a, b) => levelOf(b.level).rank - levelOf(a.
 const LS_KEY = 'hmi-alarm-history';       // 本地兜底（后端没开时用）
 const MAX_BYTES = 5 * 1024 * 1024;        // 内存里这份的上限：与后端 ALARM_CAP_BYTES 一致，
                                           // 超了就从最早那条开始丢（环形，现场记录也不能无限长）
-const LS_MAX_BYTES = 1024 * 1024;         // localStorage 只缓存最近 ~1MB：5MB 配额还要留给工程
+const LS_MAX_BYTES = 1024 * 1024;         // localStorage 只缓存最近 ~1MB，控制离线写入开销
                                           // （工程里嵌 base64 图片很容易到 MB 级，不能让它写不进去）
 const TICK_MS = 200;
 const DUP_WINDOW_MS = 60000;              // 同一条报警在这个窗口内"还没恢复"的那些算同一次（与后端一致）

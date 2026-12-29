@@ -104,6 +104,14 @@ function propDefaults(def) {
   return deepClone(rest);
 }
 
+function indexVariables(variables) {
+  const index = new Map();
+  for (const v of variables) {
+    if (v && !index.has(v.name)) index.set(v.name, v);
+  }
+  return index;
+}
+
 /**
  * 规范化工程数据：补齐缺失字段，避免导入残缺 JSON 时整个界面崩。
  * （只补结构，不臆造内容；返回同一对象引用）
@@ -217,6 +225,7 @@ function normalize(data) {
   if (!Array.isArray(data.pages) || !data.pages.length) {
     data.pages = [{ id: genId('pg'), name: '画面1', type: 'page', popupW: 420, popupH: 240, widgets: [] }];
   }
+  let variablesByName;
   data.pages.forEach(p => {
     if (!p.id) p.id = genId('pg');
     // 三种页面：page 普通页 / popup 弹窗 / base 公共底（认不出的老写法一律当普通页）
@@ -269,7 +278,7 @@ function normalize(data) {
       if (bvName && 'dispType' in w.props && w.props.dispType === 'float'
         && (w.props.decimals === undefined || w.props.decimals === 1)
         && (!w.props.fmt || w.props.fmt === '%.1f')) {
-        const bv = data.variables.find(x => x && x.name === bvName);
+        const bv = (variablesByName ||= indexVariables(data.variables)).get(bvName);
         const bd = bv && dtypeOfVarType(bv.type);
         if (bd && bd !== 'float') applyDtypeToWidget(w, bd);
       }
@@ -399,21 +408,24 @@ function remapKeys(obj, remap) {
  *   n = 这是第几份（1、2、3…），seqStep = 名字序号步长（可负），addrStep = 地址间隔（可负，0=按类型）
  */
 function remapVars(src, copy, n, opt) {
-  const map = {};
+  const map = new Map();
   const remap = name => {
     if (!name) return name;
-    if (name in map) return map[name];
+    if (map.has(name)) return map.get(name);
     const tail = /\d+$/.test(name);
     if (!tail && opt.varMode !== 'always') return name;     // 不带数字就当共用同一个变量
     const out = bumpSeq(name, n * opt.seqStep);
-    map[name] = out;
-    if (opt.vars.some(v => v.name === out)) return out;     // 已经存在：直接用，不重复建
-    const from = opt.vars.find(v => v.name === name);
+    map.set(name, out);
+    const byName = opt.byName ||= indexVariables(opt.vars);
+    if (byName.has(out)) return out;                     // 同一批刚生成的变量也在索引里
+    const from = byName.get(name);
     if (!from) { opt.missing.add(out); return out; }        // 源变量不在表里 → 推不出类型/地址
     const step = opt.addrStep !== 0 ? opt.addrStep : wordsFor(from.type, from.len);
     const addr = from.address ? bumpAddr(from.address, step * n) : '';
     if (opt.autoVar) {
-      opt.vars.push({ name: out, type: from.type, address: addr, len: from.len || 0, value: from.value });
+      const variable = { name: out, type: from.type, address: addr, len: from.len || 0, value: from.value };
+      opt.vars.push(variable);
+      byName.set(out, variable);
       opt.created.push({ name: out, address: addr, type: from.type, from: name });
       if (from.address && !addr) opt.noAddr.push(out);      // 地址写法认不出（如 DB1.DBD4）→ 得手填
     } else {
@@ -459,16 +471,18 @@ function widgetsByZ(widgets) {
 export const project = {
   data: null,
   currentId: null,   // 当前编辑页 id
+  _varsByName: null,
   _widCache: null,   // 控件 id 索引缓存（见 _widgetIndex）
   _dirty: new Set(), // 需要重画 DOM 的控件 id
   _synced: new Set(),// DOM 已经是最新的控件 id（拖动这类直接改样式的情况）
 
   /* ── 加载/替换 ── */
-  load() {
-    try {
-      const s = localStorage.getItem(LS_KEY);
-      this.data = s ? JSON.parse(s) : null;
-    } catch { this.data = null; }
+  load(cachedData) {
+    if (cachedData === undefined) {
+      try { cachedData = JSON.parse(localStorage.getItem(LS_KEY) || 'null'); }
+      catch { cachedData = null; }
+    }
+    this.data = cachedData;
     // ⚠️ 只有「本地压根没有可用工程」或「本地那份正是**没人动过的旧版内置模板**」才用新种子覆盖。
     // 绝不能凭 meta.seedVersion 缺失就覆盖：导入的 JSON / 读服务器拿到的工程
     // 本来就没有这个键，那样会在刷新后把用户的工程静默换成模板（丢工程）。
@@ -486,7 +500,7 @@ export const project = {
   },
   /**
    * 启动时该不该**自动**从服务器读工程回来？
-   *   ① 本机浏览器里压根没有工程（客户机/PyWebView 每次打开都是新的 profile，localStorage 空的）；或
+   *   ① 本机浏览器里压根没有工程（客户机/PyWebView 每次打开都是新的 profile，本地缓存是空的）；或
    *   ② 现在这份还是「没动过的默认演示工程」（上次也是空的，只是被自动保存下来了）。
    * 本机有用户自己的工程时**一律不动**（绝不静默覆盖别人的东西）。
    * 两个条件都会在读了服务器工程之后自动消失（工程里没有 autoSeed 标记）。
@@ -496,6 +510,7 @@ export const project = {
   },
   replaceData(data, { fromHistory = false } = {}) {
     this.data = normalize(data);
+    this._varsByName = null;
     if (!this.pages().find(p => p.id === this.currentId)) this.currentId = this.data.pages[0]?.id;
     this._widCache = null;                                        // 换工程了：控件索引缓存作废
     bus.emit('selection:changed', { ids: [] });                   // 选中的是老工程里的控件，清掉
@@ -513,14 +528,19 @@ export const project = {
   },
 
   /* ── 通知 ── */
-  touch() { bus.emit('project:changed'); },
-  /** @param {{merge?:boolean}} [opts] 透传给 history.push（连击类操作合并为 1 步撤销） */
+  touch(change) {
+    if (change?.variables !== false) this._varsByName = null;
+    bus.emit('project:changed', change);
+  },
+  /** @param {{merge?:boolean, variables?:boolean, widgetList?:boolean, canvas?:boolean, list?:boolean}} [opts]
+   * variables:false 表示变量表未改，widgetList:true 表示当前页只追加或删除了控件。
+   * list:false 表示清单的行内容和数量未变。 */
   commit(label, opts) {
     // 用户真动过这份工程了 → 摘掉「默认演示工程」标记：
     // 之后启动不会再被服务器上那份替换掉（那是给"新浏览器里什么都没有"准备的）
     if (this.data?.meta) delete this.data.meta.autoSeed;
     history.push(label || '操作', opts);
-    this.touch();
+    this.touch(opts);
   },
 
   /* ── 页面 ── */
@@ -533,7 +553,7 @@ export const project = {
     this.currentId = id;
     bus.emit('selection:changed', { ids: [] });
     bus.emit('page:current', { pageId: id });
-    this.touch();
+    this.touch({ variables: false, viewOnly: true });
   },
   addPage(type) {
     const n = this.data.pages.filter(p => p.type === type).length + 1;
@@ -679,7 +699,7 @@ export const project = {
   },
   updatePage(id, patch) {
     Object.assign(this.getPage(id), patch);
-    this.commit('修改页面');
+    this.commit('修改页面', { variables: false });
   },
 
   /* ── 控件 ── */
@@ -705,15 +725,16 @@ export const project = {
     // 只在这里落一个新控件的初值 —— 老工程里没这个键的控件照旧当没勾，读进来不会被动改配置。
     if (def.defaultFollow) widget.followBind = true;
     page.widgets.push(widget);
-    this.commit('添加控件');
+    this.commit('添加控件', { variables: false, widgetList: true });
     return widget;
   },
   deleteWidgets(ids) {
     const page = this.currentPage();
     if (!ids.length) return;
-    page.widgets = page.widgets.filter(w => !ids.includes(w.id));
+    const remove = new Set(ids);
+    page.widgets = page.widgets.filter(w => !remove.has(w.id));
     bus.emit('selection:changed', { ids: [] });
-    this.commit('删除控件');
+    this.commit('删除控件', { variables: false, widgetList: true });
   },
   cloneWidgets(ids) {
     const page = this.currentPage();
@@ -746,7 +767,7 @@ export const project = {
       newIds.push(copy.id);
     });
     bus.emit('selection:changed', { ids: newIds });
-    this.commit('粘贴控件');
+    this.commit('粘贴控件', { variables: false, widgetList: true });
     return newIds;
   },
 
@@ -816,7 +837,7 @@ export const project = {
       });
     }
     bus.emit('selection:changed', { ids: newIds });
-    this.commit('多重复制');
+    this.commit('多重复制', { variables: created.length !== 0, widgetList: true });
     return { ids: newIds, missingVars: [...missing], createdVars: created, noAddrVars: noAddr };
   },
 
@@ -1358,18 +1379,22 @@ export const project = {
        · 一起拖动、一起缩放、一起删除/复制（多选那套机制直接复用）
        · 不做嵌套：整组再组合 = 换一个新组号，行为和"多选"一致 */
   groupWidgets(ids) {
-    const ws = this.currentWidgets().filter(w => ids.includes(w.id));
+    const keys = new Set(ids);
+    const ws = this.currentWidgets().filter(w => keys.has(w.id));
     if (ws.length < 2) return null;
     const gid = genId('g');
     ws.forEach(w => { w.group = gid; });
-    this.commit('组合');
+    this.markDirty(ws.map(w => w.id));
+    this.commit('组合', { variables: false });
     return gid;
   },
   ungroupWidgets(ids) {
-    const ws = this.currentWidgets().filter(w => ids.includes(w.id) && w.group);
+    const keys = new Set(ids);
+    const ws = this.currentWidgets().filter(w => keys.has(w.id) && w.group);
     if (!ws.length) return 0;
     ws.forEach(w => { delete w.group; });
-    this.commit('取消组合');
+    this.markDirty(ws.map(w => w.id));
+    this.commit('取消组合', { variables: false });
     return ws.length;
   },
   /** 同组的全部控件 id（含自己）；没编组就只返回自己 */
@@ -1389,7 +1414,9 @@ export const project = {
   },
   /** 选择里是不是"正好一整组"（属性面板/缩放柄据此判断按组处理）*/
   isWholeGroup(ids) {
-    const ws = this.currentWidgets().filter(w => ids.includes(w.id));
+    if (ids.length < 2) return false;
+    const keys = new Set(ids);
+    const ws = this.currentWidgets().filter(w => keys.has(w.id));
     if (ws.length < 2) return false;
     const g = ws[0].group;
     return !!g && ws.every(w => w.group === g) && this.expandGroups([ws[0].id]).length === ws.length;
@@ -1405,9 +1432,10 @@ export const project = {
   },
   /** 批量更新几何/顶层字段 */
   updateWidgets(ids, patch) {
-    this.currentWidgets().forEach(w => { if (ids.includes(w.id)) Object.assign(w, patch); });
+    const selected = new Set(ids);
+    this.currentWidgets().forEach(w => { if (selected.has(w.id)) Object.assign(w, patch); });
     this.markDirty(ids);
-    this.touch();
+    this.touch({ variables: false });
   },
   /** 更新单个控件 props 键 */
   updateWidgetProp(id, key, value, { notify = true } = {}) {
@@ -1422,7 +1450,7 @@ export const project = {
       const cur = String(w.props.operate || '');
       w.props.operate = value === true ? 'view' : (cur === 'view' || !cur ? 'pick' : cur);
       this.markDirty(id);
-      if (notify) this.touch();
+      if (notify) this.touch({ variables: false });
       return;
     }
     if (w.type === 'button' && key === 'showState') {
@@ -1441,7 +1469,7 @@ export const project = {
       syncIntDecimalsFmt(w, key, wasInt);
     }
     this.markDirty(id);
-    if (notify) this.touch();
+    if (notify) this.touch({ variables: false });
   },
   updateWidgetField(id, key, value) {
     const w = this.getWidget(id);
@@ -1452,19 +1480,19 @@ export const project = {
       // 否则新绑一个 int 变量，控件还顶着默认的 dispType:'float' + fmt:'%.1f'：
       // 面板上小数位显示 1（浮点默认值），画面显示 123.0，跟「整数默认 0 位小数」对不上。
       if (key === 'bindings.variable') {
-        const v = this.data.variables.find(x => x.name === value);
+        const v = this.getVariable(value);
         if (v) syncWidgetDispType(this, v);
       }
     } else w[key] = value;
     this.markDirty(id);
-    this.touch();
+    this.touch({ variables: false });
   },
   updateWidgetActions(id, actions) {
     const w = this.getWidget(id);
     if (!w) return;
     w.actions = actions;
     this.markDirty(id);
-    this.touch();
+    this.touch({ variables: false });
   },
   zStepAvailability(ids) {
     const available = { up: false, down: false };
@@ -1505,7 +1533,7 @@ export const project = {
       dirty.push(widget.id);
     });
     this.markDirty(dirty);
-    this.commit(up ? '上移一层' : '下移一层');
+    this.commit(up ? '上移一层' : '下移一层', { variables: false });
   },
 
   setZ(ids, where) {
@@ -1518,11 +1546,19 @@ export const project = {
       w.z = where === 'top' ? top + 1 : bottom - 1;
     });
     this.markDirty(ids);           // z 是写在元素样式上的，改层级要重画这几个
-    this.commit('调整层级');
+    this.commit('调整层级', { variables: false });
   },
 
   /* ── 变量 ── */
   variables() { return this.data.variables; },
+  getVariable(name) {
+    const vars = this.variables();
+    const current = this._varsByName;
+    if (current?.vars === vars && current.size === vars.length) return current.index.get(name);
+    const index = indexVariables(vars);
+    this._varsByName = { vars, size: vars.length, index };
+    return index.get(name);
+  },
   recipeVariables() {
     const names = new Set(Array.isArray(this.data.recipeVariables) ? this.data.recipeVariables : []);
     return this.variables().filter(v => names.has(v.name));
@@ -1751,7 +1787,7 @@ export const project = {
     if (!w.props) w.props = {};
     w.props.permLevel = levelId || '';
     this.markDirty(id);
-    this.commit('设置控件权限');
+    this.commit('设置控件权限', { variables: false });
     return true;
   },
 
@@ -1994,6 +2030,6 @@ export const project = {
   /* ── 画布 ── */
   updateCanvas(patch) {
     Object.assign(this.data.meta.canvas, patch);
-    this.commit('画布设置');
+    this.commit('画布设置', { variables: false });
   },
 };

@@ -29,14 +29,14 @@ const isFontPropKey = (k) => /^(fontSize|textSize|numberSize|valueSize)$/.test(S
 /** 输入范围上下限能用的变量类型（只有数值变量能当边界；bool/string 拿来做限制是静默失效） */
 const LIMIT_TYPES = ['int', 'uint', 'dint', 'udint', 'real', 'lreal'];
 
-const commitLater = debounce(() => project.commit('修改属性', { merge: true }), 600);
+const commitLater = debounce(() => project.commit('修改属性', { merge: true, variables: false }), 600);
 
 /**
  * 图片导入：把选中的图缩到最长边 ≤1280 再重编码（优先 WebP，能保住透明）。
  *
  * 为什么必须缩：图片是 base64 内嵌进工程 JSON 的（全工程没有"图片文件"，只有 src 这个 dataURL），
  * 一张 1200×1200 的截图就有 6MB+，直接撞两条硬上限：
- *   · 本地缓存 localStorage ≈5MB → 状态栏报「自动保存失败：浏览器存储已满」
+ *   · 本地缓存 IndexedDB 单份工程 20 MB → 超出时在状态栏提示保存工程文件
  *   · WS 单帧 1MB / 单条消息 4MB（server/wschannel.py）→ 工程根本存不进服务器
  * 实测一张 6.3MB 的 PNG 导进去：缓存写失败、服务器工程里连控件都没有，刷新一下就没了。
  * 画面上放的图 1280 像素 + WebP 已经足够清楚（触摸屏看的是画面，不是原图的像素级细节）。
@@ -288,7 +288,7 @@ function renderPageProps(body) {
     document.getElementById(id).addEventListener('change', upd));
   document.getElementById('ppName').addEventListener('change', e => {
     project.data.meta.name = e.target.value;
-    project.commit('改工程名');
+    project.commit('改工程名', { variables: false, canvas: false });
   });
   // 公共底（可多层）：上移/下移换层序、✕ 去掉一层、下拉叠一层 —— 都走 project 的整套设定
   body.querySelectorAll('[data-basemove]').forEach(btn => btn.addEventListener('click', () => {
@@ -365,10 +365,9 @@ function setWidgetDecimals(w, type, value) {
 
 function commonProperties(widgets) {
   const definitions = widgets.map(w => registry.get(w.type));
-  const variables = new Map(project.variables().map(v => [v.name, v.type]));
   const activeProps = definitions.map((def, i) => {
     const w = widgets[i];
-    const boundType = variables.get(w.bindings?.variable);
+    const boundType = project.getVariable(w.bindings?.variable)?.type;
     const fields = (def?.props || []).filter(p => widgetPropVisible(p, w, boundType)).flatMap(p => {
       if (BATCH_TYPES.has(p.type)) return [{ ...p, options: widgetPropOptions(p, boundType) }];
       if (p.type === 'varOrValue' && w.props[p.modeKey] !== 'var') {
@@ -484,7 +483,7 @@ function renderMultiProps(body, ids) {
       if (!Number.isFinite(v)) return;
       if (key === 'w' || key === 'h') { if (v < 8) return; }
       project.updateWidgets(ids, { [key]: v });
-      project.commit('批量几何');
+      project.commit('批量几何', { variables: false });
     });
   });
   const apply = (p, valueFor) => {
@@ -512,7 +511,7 @@ function renderMultiProps(body, ids) {
       // 画布照常更新，属性面板保留焦点，避免失焦提交时重建下一个要点的输入框。
       committingBatch = true;
       try {
-        project.commit(p.font ? '批量修改字号' : '批量修改属性', { merge: p.font });
+        project.commit(p.font ? '批量修改字号' : '批量修改属性', { merge: p.font, variables: false });
       } finally {
         committingBatch = false;
       }
@@ -655,7 +654,7 @@ function renderWidgetProps(body, w) {
     // 改了会把导入来的类型覆盖掉（声明类型和节点实际类型对不上，读回来/写下去都按错类型解），
     // 现场表现就是「值不对、写不进」，而且看不出是谁改的。要换类型就去 PLC 改完重新导入。
     const bindForType = w.bindings?.variable
-      ? project.variables().find(x => x.name === w.bindings.variable) : null;
+      ? project.getVariable(w.bindings.variable) : null;
     const dtypeLocked = !!bindForType && backend.isOpcua();
     // 逐条属性的 HTML（下面按 group 分栏时会反复调用它）。
     // ⚠ 里面照旧写 `html += …`：靠外面那层临时清空/还原来"接住"这一条的 HTML，
@@ -733,7 +732,7 @@ function renderWidgetProps(body, w) {
         // 没绑变量时这一格只决定控件自己的显示格式。
         // + 浮点的小数位（0=无小数点），改了同步写 dispType/decimals/fmt
         const bindVar = w.bindings?.variable
-          ? project.variables().find(x => x.name === w.bindings.variable) : null;
+          ? project.getVariable(w.bindings.variable) : null;
         const rawVarType = String(bindVar?.type || '');
         let fromVar = bindVar ? dtypeOfVarType(rawVarType) : '';
         // ⚠ bool（以及认不出的类型）没有对应的数值格式：以前这里会**掉回控件自己那份 dispType**，
@@ -1064,14 +1063,14 @@ ${esc(shown)}</textarea>`;
       if (i18nTextKey) {
         const raw = w.props ? w.props[i18nTextKey] : '';
         setTranslationFor(raw, v);
-        project.commit('修改译文');
+        project.commit('修改译文', { variables: false });
         return;
       }
       if (i18nFontKey) {
         const px = Math.round(Number(v) || 0);
         setWidgetFontPx(w, i18nFontKey, px);
         if (normalize) inp.value = widgetFontPx(w, i18nFontKey);
-        project.commit('修改字号');
+        project.commit('修改字号', { variables: false });
         return;
       }
       project.updateWidgetProp(w.id, inp.dataset.prop, v);
@@ -1106,7 +1105,7 @@ ${esc(shown)}</textarea>`;
       // 顺着它写回变量表会把类型写成空串，变量就成了"没有类型"，比不改坏得多。踩过。
       if (!varTypeOfDtype(t)) return;
       const bind = project.getWidget(w.id)?.bindings?.variable || '';
-      const bv = bind ? project.variables().find(v => v.name === bind) : null;
+      const bv = bind ? project.getVariable(bind) : null;
       if (bv) {
         // OPC UA：导入来的类型不许在控件属性里改（disabled 的 select 本来也点不动，
         // 这里是双保险：脚本改 value + dispatchEvent 也拦住）
@@ -1145,12 +1144,12 @@ ${esc(shown)}</textarea>`;
       inp.value = n;   // 回写规范化后的值
       const cur = project.getWidget(w.id);
       const bind = cur?.bindings?.variable || '';
-      const bv = bind ? project.variables().find(v => v.name === bind) : null;
+      const bv = bind ? project.getVariable(bind) : null;
       if (bv && !dtypeOfVarType(bv.type)) return;   // bool/认不出的变量：面板上这格本来就不显示
       // 有效类型：绑了变量以变量为准，否则控件自己的 dispType（老工程回落 fmt 反推）
       const t = (bv ? dtypeOfVarType(bv.type) : '') || cur?.props?.dispType || dtypeFromFmt(cur?.props?.fmt);
       setWidgetDecimals(cur, t, n);
-      project.touch();
+      project.touch({ variables: false });
       commitLater();
     });
   });
@@ -1217,7 +1216,7 @@ ${esc(shown)}</textarea>`;
       project.updateWidgetField(w.id, `bindings.${key}`, sel.value.trim());
       // 勾了「动作变量和显示变量一致」→ 显示变量一改，动作里的变量跟着改（只对主绑定那格）
       const cur = project.getWidget(w.id);
-      if (key === 'variable' && cur?.followBind && syncFollowBind(cur, sel.value.trim())) project.commit('修改绑定变量');
+      if (key === 'variable' && cur?.followBind && syncFollowBind(cur, sel.value.trim())) project.commit('修改绑定变量', { variables: false });
       commitLater();
     };
     // 边打字边体检（标红 + 说明）；写进工程还是等 change —— 边打字边写会把
@@ -1238,7 +1237,7 @@ ${esc(shown)}</textarea>`;
   };
   const writeConds = (list, what) => {
     project.updateWidgetProp(w.id, 'gateConds', list);
-    project.commit(what || '修改启用条件');
+    project.commit(what || '修改启用条件', { variables: false });
   };
   body.querySelectorAll('[data-gk]').forEach(inp => {
     const gi = +inp.closest('.gate-cond')?.dataset.gi;
@@ -1300,7 +1299,7 @@ ${esc(shown)}</textarea>`;
     }
     arr[slot] = name;
     project.updateWidgetField(w.id, 'bindings.variables', arr);
-    project.commit('修改数据通道');
+    project.commit('修改数据通道', { variables: false });
   };
   body.querySelectorAll('[data-chanslot]').forEach(inp => {
     inp.addEventListener('input', () => markVarInput(inp, w));
@@ -1315,7 +1314,7 @@ ${esc(shown)}</textarea>`;
     one[key] = val;
     scales[name] = one;
     cur.props.scales = scales;
-    project.touch();
+    project.touch({ variables: false });
     commitLater();
   };
   body.querySelectorAll('[data-scalek]').forEach(inp => {
@@ -1338,7 +1337,7 @@ ${esc(shown)}</textarea>`;
       const cur = project.getWidget(w.id);
       if (!cur) return;
       cur.props.colors = { ...(cur.props.colors || {}), [inp.dataset.chancolor]: inp.value };
-      project.touch();
+      project.touch({ variables: false });
       commitLater();
     });
   });
@@ -1388,7 +1387,7 @@ ${esc(shown)}</textarea>`;
     // ⚠ 只在这时**确实有显示变量**才把动作变量改掉：没有显示变量还把动作变量清空，
     //   等于勾一下勾选框把用户配好的变量弄没了（踩过）—— 那种情况只提示去选显示变量
     if (followEl.checked && cur.bindings?.variable) syncFollowBind(cur, cur.bindings.variable);
-    project.touch();
+    project.touch({ variables: false });
     commitLater();
     render();                                  // 只读/可编辑要跟着切换
   });
@@ -1477,7 +1476,7 @@ function renderActions(box, w) {
       if (next.length !== acts.length) return refresh();
       next.splice(i, 1);
       project.updateWidgetActions(w.id, next);
-      project.commit('删除动作');
+      project.commit('删除动作', { variables: false });
       refresh();     // 立即重绘：否则行会留在面板上，直到切页/重选控件才消失
     });
     item.querySelectorAll('[data-ap]').forEach(inp => {
@@ -1513,7 +1512,7 @@ function renderActions(box, w) {
       }
       next[idx] = { trigger: 'click', type: sel.value, params: keep };
       project.updateWidgetActions(w.id, next);
-      project.commit('切换动作类型');
+      project.commit('切换动作类型', { variables: false });
       refresh();
     });
   });
@@ -1530,7 +1529,7 @@ function renderActions(box, w) {
         ? { variable: cur.bindings.variable } : {} };
     const next = [...(cur.actions || []), act];
     project.updateWidgetActions(w.id, next);
-    project.commit('添加动作');
+    project.commit('添加动作', { variables: false });
     refresh();
   };
 }
@@ -1573,7 +1572,7 @@ function varNoteFn(kind, w, types, slot) {
       const at = used.findIndex((n, i) => n === name && i !== slot);
       if (at >= 0) return `已在通道${at + 1}`;
     }
-    const v = project.variables().find(x => x.name === name);
+    const v = project.getVariable(name);
     if (types && v?.type && !types.includes(v.type)) return `类型不匹配（${v.type}）`;
     return '';
   };
@@ -1589,7 +1588,7 @@ const COND_TYPES = new Set(['bool']);
 
 /** 条件里那个变量的类型（找不到 = 空串：变量可能改名/删了） */
 function gateVarType(name) {
-  return String(project.variables().find(v => v.name === String(name || '').trim())?.type || '').toLowerCase();
+  return String(project.getVariable(String(name || '').trim())?.type || '').toLowerCase();
 }
 
 /**
@@ -1701,7 +1700,7 @@ function varIssueOf(inp, w) {
     const key = inp.dataset.bind || 'variable';
     const types = def.binding?.[key]?.types;
     const label = def.binding?.[key]?.label || '这个控件';
-    const v = project.variables().find(x => x.name === name);
+    const v = project.getVariable(name);
     if (!v) return `⚠ 变量表里没有「${name}」—— 运行时不生效（改名了就在这里重选一个）`;
     if (types && v.type && !types.includes(v.type)) {
       return `⚠「${name}」是 ${v.type} 类型，「${label}」要 ${types.join(' / ')}`;
@@ -1710,7 +1709,7 @@ function varIssueOf(inp, w) {
   }
   if (inp.dataset.chanslot !== undefined) {
     const types = def.binding?.variables?.types || CHAN_TYPES;
-    const v = project.variables().find(x => x.name === name);
+    const v = project.getVariable(name);
     const slot = +inp.dataset.chanslot;
     const dupAt = (w.bindings?.variables || []).findIndex((n, i) => n === name && i !== slot);
     if (dupAt >= 0) return `⚠「${name}」已经在通道${dupAt + 1}用了 —— 同一变量只能占一路`;
@@ -1722,7 +1721,7 @@ function varIssueOf(inp, w) {
   }
   // 范围上下限的变量格：名字得在变量表里，而且必须是数值变量（bool/string 当边界 = 静默失效）
   if (inp.dataset.vpick === 'limit') {
-    const v = project.variables().find(x => x.name === name);
+    const v = project.getVariable(name);
     if (!v) return `⚠ 变量表里没有「${name}」—— 这一端运行时不限制`;
     if (v.type && !LIMIT_TYPES.includes(v.type)) {
       return `⚠「${name}」是 ${v.type}，范围上下限要数值变量（${LIMIT_TYPES.join(' / ')}）`;
@@ -1731,7 +1730,7 @@ function varIssueOf(inp, w) {
   }
   // 动作里的变量：不限类型，但名字得在变量表里
   if (inp.dataset.ap) {
-    if (!project.variables().some(x => x.name === name)) {
+    if (!project.getVariable(name)) {
       return `⚠ 变量表里没有「${name}」—— 点这个动作不会写进去`;
     }
   }

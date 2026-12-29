@@ -30,6 +30,9 @@ let zoom = 1;
 
 let canvasEl, overlayEl, wrapEl;
 let selectedIds = new Set();
+const canvasWidgets = new Map();  // 控件 id → DOM、所属层和预览变量
+const boundWidgets = new Map();   // 变量名 → 受影响的控件 id
+let editing = true;
 let gridOn = true;
 const GRID = 5;
 let clipboard = [];
@@ -41,19 +44,20 @@ export function initCanvas() {
   wrapEl = document.getElementById('canvasWrap');
   wrapEl.tabIndex = -1;
 
-  bus.on('project:changed', () => {
+  bus.on('project:changed', change => {
     // 只改了属性/绑定这类「局部变化」时，别把上千个控件整块拆了重建：
     // 1000 个控件整块重建要 20ms 以上（真机上还要加上重排重绘），只重画改动的那几个才跟得上手速。
-    if (!patchDirty()) renderAll();
-    refreshOverlay();
+    if (editing && change?.canvas !== false && !patchDirty(change)) renderAll();
   });
-  bus.on('page:current', () => renderAll());
   // 切语言（多语言工程的「预览语言」/运行态右键换语言）→ 画布上控件文字跟着换
-  bus.on('i18n:lang', () => renderAll());
-  bus.on('selection:changed', d => applySelection(d.ids || []));
+  bus.on('i18n:lang', () => { if (editing) renderAll(); });
+  bus.on('selection:changed', d => {
+    if (d !== publishedSelection) applySelection(d.ids || []);
+  });
   bus.on('vars:changed', ({ name }) => refreshBound(name));
   bus.on('mode:changed', ({ mode }) => {
-    if (mode === 'edit') renderAll();   // 运行结束回来重绘
+    editing = mode === 'edit';
+    if (editing) renderAll();   // 运行结束回来重绘
   });
 
   bindPointer();
@@ -150,54 +154,106 @@ function makeCanvasEl(w, base, zOff) {
     el.dataset.baseId = base.id;
     el.title = `公共底「${base.name}」上的控件 —— 这一层属于公共底，双击跳到底页去改（改一次，套用它的页面全变）`;
   }
+  el.classList.toggle('grouped', !!w.group);
   return el;
 }
 
+function removeBinding(id, varName) {
+  if (!varName) return;
+  const ids = boundWidgets.get(varName);
+  ids?.delete(id);
+  if (ids && !ids.size) boundWidgets.delete(varName);
+}
+
+function indexCanvasWidget(w, el, base, zOff) {
+  const oldVar = canvasWidgets.get(w.id)?.varName;
+  const varName = rutil.stateVarOf(w);
+  if (oldVar !== varName) removeBinding(w.id, oldVar);
+  if (varName) {
+    if (!boundWidgets.has(varName)) boundWidgets.set(varName, new Set());
+    boundWidgets.get(varName).add(w.id);
+  }
+  canvasWidgets.set(w.id, { el, widget: w, base, zOff, varName });
+}
+
 /** 当前画布上按顺序应该有的控件 id（各层公共底在前、页面自己的在后）—— patchDirty 靠它判断"能不能局部重画" */
-function renderIds(page) {
-  const { bases } = project.pageLayers(page);
+function renderIds(page, bases) {
   const ids = [];
   bases.forEach(l => l.base.widgets.forEach(w => ids.push(w.id)));
   page.widgets.forEach(w => ids.push(w.id));
   return ids;
 }
 
-/**
- * 局部重画：只重建被标脏的那几个控件，其余保持原样。
- *
- * 什么时候能走这条路：DOM 里现在挂着的控件，跟工程里的当前页**一一对应**
- * （同一页、同一批 id、同样顺序）。加/删/粘贴/换页/撤销都会让这个前提不成立，
- * 那时返回 false，交给 renderAll 整块重建。
- * 顺序不能变：控件 DOM 的先后就是叠放次序（z 序）。
- */
+// 增删控件时保留原有节点和叠放顺序。切页、调整公共底层或整份替换时完整渲染。
 let lastPage = null;
 let lastIds = [];
+let lastOffsets = [];
 
-function patchDirty() {
+function patchDirty(change) {
   const page = project.currentPage();
   const dirty = project.takeDirty();
   const synced = project.takeSynced();
-  if (!dirty.size && !synced.size) return false;   // 不认识的改动（换页、加删、改画布底色…）→ 老实整块重建
+  const widgetList = change?.widgetList === true;
+  if (!widgetList && !dirty.size && !synced.size) return false;
   if (!page || page !== lastPage) return false;
-  const ids = renderIds(page);
-  if (ids.length !== lastIds.length || ids.some((id, i) => id !== lastIds[i])) return false;
 
-  const { bases, off } = project.pageLayers(page);   // 底上的控件重画时也要带同样的分层 z
-  let hit = false;
-  const els = wdEls();                         // 一次扫出 id → 元素，别按 id 反复 querySelector
-  dirty.forEach(id => {
-    if (synced.has(id)) return;                // 拖动过的：位置已经直接写在元素样式上了
-    const w = project.getWidget(id);
-    const el = els.get(id);
-    if (!w || !el) return;                     // 已经被删掉的控件：交给下一次 renderAll 收尾
-    // 这个控件属于哪一层？（底的第 i 层 → 该层的 z 基准；页面自己的 → 最上面那层）
-    const layer = bases.find(l => l.base.widgets.includes(w));
-    el.replaceWith(makeCanvasEl(w, layer?.base || null, layer ? layer.off : off));
-    hit = true;
-  });
-  if (hit) applySelection([...selectedIds]);   // 换过 DOM 了：选中框/手柄要重新量
-  if (hit) tickClocksNow();                    // 时钟控件：新 DOM 立刻显示"现在"，并按新格式定节奏
-  layoutAlarmBars(canvasEl);
+  const { bases, off } = project.pageLayers(page);
+  const offsets = [...bases.map(l => l.off), off];
+  if (offsets.length !== lastOffsets.length || offsets.some((z, i) => z !== lastOffsets[i])) return false;
+
+  const ids = renderIds(page, bases);
+  const alarmWidgets = [];
+  let clocksChanged = false;
+  const notice = (el, w) => {
+    if (w.type === 'alarmBar') alarmWidgets.push(el);
+    if (w.type === 'clock') clocksChanged = true;
+  };
+
+  if (widgetList) {
+    const keep = new Set(ids);
+    const added = page.widgets.filter(w => !canvasWidgets.has(w.id));
+    const expected = lastIds.filter(id => keep.has(id)).concat(added.map(w => w.id));
+    if (expected.length !== ids.length || expected.some((id, i) => id !== ids[i])) return false;
+
+    for (const [id, item] of canvasWidgets) {
+      if (keep.has(id)) continue;
+      if (item.widget.type === 'clock') clocksChanged = true;
+      item.el.remove();
+      canvasWidgets.delete(id);
+      removeBinding(id, item.varName);
+    }
+    const fragment = document.createDocumentFragment();
+    for (const w of added) {
+      const el = makeCanvasEl(w, null, off);
+      fragment.appendChild(el);
+      indexCanvasWidget(w, el, null, off);
+      notice(el, w);
+      dirty.delete(w.id);
+    }
+    canvasEl.appendChild(fragment);
+    lastIds = ids;
+  } else if (ids.length !== lastIds.length || ids.some((id, i) => id !== lastIds[i])) {
+    return false;
+  }
+
+  let replaced = false;
+  for (const id of dirty) {
+    if (synced.has(id)) continue;             // 拖动时已直接更新位置样式
+    const item = canvasWidgets.get(id);
+    if (!item) continue;
+    const w = item.base ? item.widget : project.getWidget(id);
+    if (!w) continue;
+    const el = makeCanvasEl(w, item.base, item.zOff);
+    if (item.el.querySelector('[data-clock-fmt]')) clocksChanged = true;
+    item.el.replaceWith(el);
+    indexCanvasWidget(w, el, item.base, item.zOff);
+    notice(el, w);
+    replaced = true;
+  }
+  if (widgetList || replaced) applySelection([...selectedIds]);
+  else refreshOverlay(true);
+  for (const el of alarmWidgets) layoutAlarmBars(el);
+  if (clocksChanged) tickClocksNow();
   return true;
 }
 
@@ -211,15 +267,25 @@ export function renderAll() {
   canvasEl.style.backgroundColor = project.data.meta.canvas.bg || '#fff';
 
   // 重建控件层（overlay 保持最上，先移除再添加）
-  canvasEl.querySelectorAll('.wd').forEach(el => el.remove());
-  // 公共底按层从下往上先画（DOM 在前 = 先画 = 在下面），页面自己的控件盖在最上面
+  canvasWidgets.forEach(({ el }) => el.remove());
+  canvasWidgets.clear();
+  boundWidgets.clear();
+  const fragment = document.createDocumentFragment();
+  const append = (w, base, zOff) => {
+    const el = makeCanvasEl(w, base, zOff);
+    fragment.appendChild(el);
+    indexCanvasWidget(w, el, base, zOff);
+  };
+  // 公共底按层从下往上先画，页面自己的控件盖在最上面。
   const { bases, off } = project.pageLayers(page);
-  bases.forEach(l => l.base.widgets.forEach(x => canvasEl.appendChild(makeCanvasEl(x, l.base, l.off))));
-  page.widgets.forEach(w => canvasEl.appendChild(makeCanvasEl(w, null, off)));
+  bases.forEach(l => l.base.widgets.forEach(w => append(w, l.base, l.off)));
+  page.widgets.forEach(w => append(w, null, off));
+  canvasEl.appendChild(fragment);
   lastPage = page;
-  lastIds = renderIds(page);
-  project.takeDirty();          // 整块重建过了，脏标记一起清掉
-  // 重建 DOM 会丢失选中态 class —— 必须恢复，否则改一次属性后面板就跳回画布属性
+  lastIds = [...canvasWidgets.keys()];
+  lastOffsets = [...bases.map(l => l.off), off];
+  project.takeDirty();
+  project.takeSynced();
   applySelection([...selectedIds]);
   layoutAlarmBars(canvasEl);   // 编辑画布也预览报警条滚动
   tickClocksNow();             // 时钟：新画出来的元素立刻显示"现在"
@@ -232,31 +298,30 @@ export function renderAll() {
 
   // 弹窗页给画布加圆角提示
   canvasEl.style.borderRadius = page.type === 'popup' ? '10px' : '0';
-  refreshOverlay();
 }
 
 /** 变量值变化 → 局部刷新编辑画布上绑定该变量的控件（含这一页套的公共底上的控件） */
 function refreshBound(varName) {
-  const page = project.currentPage();
-  if (!page) return;
-  project.renderWidgets(page).forEach(w => {
-    // 和运行态一个口径：没绑状态、只有动作变量的按钮，编辑态预览也要跟着变
-    if (rutil.stateVarOf(w) !== varName) return;
-    const el = canvasEl.querySelector(`.wd[data-id="${w.id}"]`);
-    if (el) refreshWidgetBody(el, w, 'edit', varStore);
+  if (!editing) return;
+  boundWidgets.get(varName)?.forEach(id => {
+    const item = canvasWidgets.get(id);
+    if (item) refreshWidgetBody(item.el, item.widget, 'edit', varStore);
   });
 }
 
 /* ─────────── 选中状态 ─────────── */
+let publishedSelection = null;
 let primaryId = null;   // 多选时最后点选的"主控件"（对齐/等大小的基准，高亮区别）
 
 /** 仅更新 UI（class/选中框/状态栏），不广播 —— 供 selection:changed 监听回调使用 */
 function applySelection(ids) {
+  const affected = new Set([...selectedIds, ...ids]);
   selectedIds = new Set(ids);
   if (!selectedIds.size) primaryId = null;   // 清空选择时主控件标记要一起清掉
   const multi = selectedIds.size > 1;
-  canvasEl.querySelectorAll('.wd').forEach(el => {
-    const id = el.dataset.id;
+  affected.forEach(id => {
+    const el = canvasWidgets.get(id)?.el;
+    if (!el) return;
     const sel = selectedIds.has(id);
     const w = project.getWidget(id);
     el.classList.toggle('selected', sel);
@@ -272,7 +337,7 @@ function applySelection(ids) {
   document.getElementById('stSel').textContent = n === 0 ? '未选中'
     : (grouped ? `已选中 1 组（${n} 个控件）` : `已选中 ${n} 个控件`);
   const unlocked = [...selectedIds].map(id => project.getWidget(id)).filter(w => w && !w.locked);
-  const units = selectionUnits();
+  const units = multi ? selectionUnits() : [];
   const primary = primarySelectionUnit(units);
   const canTransform = units.some(unit => unit !== primary && !unit.locked);
   for (const btn of document.querySelectorAll('#alignGroup [data-align], #alignGroup [data-size]')) {
@@ -291,7 +356,10 @@ export function select(ids, opts = {}) {
   const list = opts.raw ? [...ids] : project.expandGroups(ids);
   primaryId = list.length ? list[list.length - 1] : null;   // 最后选中者为主控件
   applySelection(list);
-  bus.emit('selection:changed', { ids: [...list] });
+  const notice = { ids: list };
+  publishedSelection = notice;
+  bus.emit('selection:changed', notice);
+  publishedSelection = null;
 }
 
 export function getSelection() { return [...selectedIds]; }
@@ -351,18 +419,12 @@ export function deleteSelection() {
  * 而纯移动只要改几个 style —— 拖动、方向键微移、对齐/均布都走这条路，
  * 改完标一下「DOM 已同步」，提交时就不用再重画。
  */
-function wdEls() {
-  const m = new Map();
-  canvasEl.querySelectorAll('.wd').forEach(el => m.set(el.dataset.id, el));
-  return m;
-}
 function syncGeom(ids) {
   const list = Array.isArray(ids) ? ids : [ids];
   if (!list.length) return;
-  const els = wdEls();
   list.forEach(id => {
     const w = project.getWidget(id);
-    const el = els.get(id);
+    const el = canvasWidgets.get(id)?.el;
     if (!w || !el) return;
     el.style.left = w.x + 'px';
     el.style.top = w.y + 'px';
@@ -372,28 +434,35 @@ function syncGeom(ids) {
   project.markSynced(list);
 }
 
-function refreshOverlay() {
-  overlayEl.innerHTML = '';
-  overlayEl.style.pointerEvents = 'none';
-  if (!selectedIds.size) return;
-  const page = project.currentPage();
-  if (!page) return;
-  const ws = page.widgets.filter(w => selectedIds.has(w.id));
+function refreshOverlay(geometryOnly = false) {
+  const existing = geometryOnly && overlayEl.firstElementChild;
+  if (!existing) {
+    overlayEl.replaceChildren();
+    overlayEl.style.pointerEvents = 'none';
+  }
+  const ws = [];
+  for (const id of selectedIds) {
+    const item = canvasWidgets.get(id);
+    const w = item && !item.base && project.getWidget(id);
+    if (w) ws.push(w);
+  }
+  if (!ws.length) return;
   const box = ws.reduce((b, w) => ({
     x1: Math.min(b.x1, w.x), y1: Math.min(b.y1, w.y),
     x2: Math.max(b.x2, w.x + w.w), y2: Math.max(b.y2, w.y + w.h),
   }), { x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity });
-  const boxEl = document.createElement('div');
+  const boxEl = existing || document.createElement('div');
   boxEl.className = 'sel-box';
   Object.assign(boxEl.style, {
     left: box.x1 - 1 + 'px', top: box.y1 - 1 + 'px',
     width: box.x2 - box.x1 + 2 + 'px', height: box.y2 - box.y1 + 2 + 'px',
   });
+  if (existing) return;
   // 单选且未锁定 → 显示 8 个缩放柄（手柄靠 CSS .sel-h 的 pointer-events:auto 接收事件；
   // selOverlay 容器保持 pointer-events:none，绝不遮挡控件本身的拖动）
   // 多选/整组 → 也在外框上给缩放柄（按组整体缩放，组内相对布局不变）
   const lockedAll = ws.every(x => x.locked);
-  if (!lockedAll && (ws.length === 1 || ws.length > 1)) {
+  if (!lockedAll) {
     HANDLES.forEach(h => {
       const el = document.createElement('div');
       el.className = 'sel-h sel-h-' + h;
@@ -461,8 +530,8 @@ function onScrollbar(e) {
 function noteBaseLayer(el) {
   const b = project.getPage(el.dataset.baseId);
   statusNote(b
-    ? `这是公共底「${b.name}」上的控件 —— 双击跳到它去改（改一次，套用它的页面全变）`
-    : '这是公共底上的控件 —— 双击跳到底页去改');
+    ? `这是公共底「${b.name}」上的控件`
+    : '这是公共底上的控件');
 }
 
 /** 双击底上的控件 = 跳到那个公共底去编辑（在普通页上也能一键到位） */
@@ -495,9 +564,8 @@ function startWidgetDrag(e, id, opts = {}) {
   // 锁定控件：可选中（查看属性），但不能拖动
   if (target?.locked) return;
 
-  const ids = [...selectedIds];
   const startX = e.clientX, startY = e.clientY;
-  const orig = page.widgets.filter(w => ids.includes(w.id) && !w.locked)
+  const orig = page.widgets.filter(w => selectedIds.has(w.id) && !w.locked)
     .map(w => ({ id: w.id, x: w.x, y: w.y }));
   let moved = false;
 
@@ -512,10 +580,10 @@ function startWidgetDrag(e, id, opts = {}) {
       const w = project.getWidget(o.id);
       const nx = snap(o.x + dx, off), ny = snap(o.y + dy, off);
       w.x = nx; w.y = ny;
-      const el = canvasEl.querySelector(`.wd[data-id="${o.id}"]`);
+      const el = canvasWidgets.get(o.id)?.el;
       if (el) { el.style.left = nx + 'px'; el.style.top = ny + 'px'; }
     });
-    refreshOverlay();
+    refreshOverlay(true);
   };
   const up = () => {
     window.removeEventListener('pointermove', move);
@@ -523,7 +591,7 @@ function startWidgetDrag(e, id, opts = {}) {
     document.body.classList.remove('dragging');
     if (moved) {
       project.markSynced(orig.map(o => o.id));   // 位置是直接改样式的，DOM 已经是最新
-      project.commit('移动控件', { merge: true });
+      project.commit('移动控件', { merge: true, variables: false, list: false });
     }
   };
   window.addEventListener('pointermove', move);
@@ -539,7 +607,7 @@ function startResize(e, handle) {
   // 多选/整组缩放：按外框比例缩放组内每个控件（保持相对布局）
   const groupMode = sel.length > 1;
   if (groupMode) {
-    const ws = project.currentWidgets().filter(x => sel.includes(x.id));
+    const ws = project.currentWidgets().filter(x => selectedIds.has(x.id));
     if (ws.some(x => x.locked)) return;
     const bx1 = Math.min(...ws.map(x => x.x)), by1 = Math.min(...ws.map(x => x.y));
     const bx2 = Math.max(...ws.map(x => x.x + x.w)), by2 = Math.max(...ws.map(x => x.y + x.h));
@@ -568,7 +636,7 @@ function startResize(e, handle) {
         it.y = Math.round(ny + (o.y - b0.y) * ky);
         it.w = Math.max(MIN_SIZE, Math.round(o.w * kx));
         it.h = Math.max(MIN_SIZE, Math.round(o.h * ky));
-        const el = canvasEl.querySelector(`.wd[data-id="${o.id}"]`);
+        const el = canvasWidgets.get(o.id)?.el;
         if (el) {
           el.style.left = it.x + 'px'; el.style.top = it.y + 'px';
           el.style.width = it.w + 'px'; el.style.height = it.h + 'px';
@@ -576,7 +644,7 @@ function startResize(e, handle) {
           refreshWidgetBody(el, it, 'edit', varStore);
         }
       });
-      refreshOverlay();
+      refreshOverlay(true);
     };
     const upG = () => {
       window.removeEventListener('pointermove', moveG);
@@ -584,7 +652,7 @@ function startResize(e, handle) {
       document.body.classList.remove('resizing');
       // 宽高变了：内容要按新尺寸重排 → 标脏，让画布只重画这几个控件
       project.markDirty(orig.map(o => o.id));
-      project.commit('缩放组合', { merge: true });
+      project.commit('缩放组合', { merge: true, variables: false, list: false });
     };
     window.addEventListener('pointermove', moveG);
     window.addEventListener('pointerup', upG);
@@ -609,12 +677,12 @@ function startResize(e, handle) {
     if (nh < MIN_SIZE) { if (handle.includes('n')) ny = y0 + h0 - MIN_SIZE; nh = MIN_SIZE; }
     w.x = snap(nx, off); w.y = snap(ny, off);
     w.w = Math.max(MIN_SIZE, Math.round(nw)); w.h = Math.max(MIN_SIZE, Math.round(nh));
-    const el = canvasEl.querySelector(`.wd[data-id="${w.id}"]`);
+    const el = canvasWidgets.get(w.id)?.el;
     if (el) {
       el.style.left = w.x + 'px'; el.style.top = w.y + 'px';
       el.style.width = w.w + 'px'; el.style.height = w.h + 'px';
     }
-    refreshOverlay();
+    refreshOverlay(true);
   };
   const up = () => {
     window.removeEventListener('pointermove', move);
@@ -622,7 +690,7 @@ function startResize(e, handle) {
     document.body.classList.remove('resizing');
     // 宽高变了：内容要按新尺寸重排 → 标脏，让画布只重画这一个控件（不是整块重建）
     project.markDirty(w.id);
-    project.commit('调整大小', { merge: true });
+    project.commit('调整大小', { merge: true, variables: false, list: false });
   };
   window.addEventListener('pointermove', move);
   window.addEventListener('pointerup', up);
@@ -773,7 +841,7 @@ function bindKeys() {
     });
     syncGeom(moved);            // 位置直接改样式：上千个控件时别整块重建
     // merge：连按方向键只占 1 步撤销（否则 60 步历史瞬间被微移冲掉）
-    project.commit('微移控件', { merge: true });
+    project.commit('微移控件', { merge: true, variables: false, list: false });
   });
 }
 
@@ -863,7 +931,7 @@ export function alignWidgets(type) {
     });
     // 位置直接改样式，再提交 —— 顺序不能反：提交会广播 project:changed，画布据此决定重画范围
     syncGeom(units.flatMap(u => u.ids));
-    project.commit(type === 'hdist' ? '水平均布' : '垂直均布');
+    project.commit(type === 'hdist' ? '水平均布' : '垂直均布', { variables: false, list: false });
     return;
   }
 
@@ -878,7 +946,7 @@ export function alignWidgets(type) {
     else if (type === 'vcenter') moveUnitTo(u, u.x, Math.round(primaryUnit.y + primaryUnit.h / 2 - u.h / 2));
   });
   syncGeom(units.flatMap(u => u.ids));
-  project.commit('对齐');
+  project.commit('对齐', { variables: false, list: false });
 }
 
 /** 等大小：以主控件（高亮）所在单位为基准
@@ -901,7 +969,7 @@ export function makeSameSize(type) {
   });
   // 改了宽高：内容要按新尺寸重排，所以标脏让画布只重画这几个（不是整块重建）
   project.markDirty(units.flatMap(u => u.ids));
-  project.commit(type === 'both' ? '等大小' : type === 'width' ? '等宽' : '等高');
+  project.commit(type === 'both' ? '等大小' : type === 'width' ? '等宽' : '等高', { variables: false, list: false });
 }
 
 export function getGrid() { return gridOn; }
@@ -927,19 +995,21 @@ export function toggleLock() {
     if (idSet.has(w.id)) w.locked = !allLocked;
   });
   project.markDirty(ids);
-  project.commit(allLocked ? '解锁控件' : '锁定控件');
+  project.commit(allLocked ? '解锁控件' : '锁定控件', { variables: false });
   return !allLocked;   // 返回新锁定状态
 }
 
 /** 定位到某个控件：选中 + 滚动居中 + 闪烁高亮（供控件清单跳转用）
  *  opts.raw = true 时不做整组扩展（清单里 Alt+点击 = 只要组里的这一个） */
 export function focusWidget(id, opts = {}) {
-  const el = canvasEl.querySelector(`.wd[data-id="${id}"]`);
+  const el = canvasWidgets.get(id)?.el;
   if (!el) return;
   select([id], opts);
   el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'smooth' });
-  el.classList.remove('flash');
-  void el.offsetWidth;            // 强制重排，重启闪烁动画
+  if (el.classList.contains('flash')) {
+    el.classList.remove('flash');
+    void el.offsetWidth;          // 重复定位同一控件时才重启闪烁
+  }
   el.classList.add('flash');
   setTimeout(() => el.classList.remove('flash'), 1600);
 }

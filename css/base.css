@@ -304,6 +304,13 @@ select.f-select:focus-visible { outline: 2px solid #c4d7fb; outline-offset: 1px;
   margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--border);
 }
 .vs-replace .f-label { width: auto; }
+.vs-check { flex: none; }
+.vs-text-hit { padding-block: 5px; }
+.vs-text-location, .vs-text-source { overflow: hidden; text-overflow: ellipsis; }
+.vs-text-location { color: var(--text-2); font-size: 11px; }
+.vs-text-source { font-weight: 600; }
+.vs-text-paging { display: flex; justify-content: center; align-items: center; gap: 8px; padding-top: 6px; font-size: 12px; }
+
 .dlg-area {
   display: block; width: 100%; box-sizing: border-box; min-height: 210px; height: 210px;
   resize: vertical; padding: 9px 11px; font: 13px/1.7 var(--mono);

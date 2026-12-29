@@ -11,12 +11,13 @@ import net from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { installPageShim, installNodeFetchPatch } from './_wsfetch.mjs';
 const req = createRequire('C:/Users/Administrator/.workbuddy/binaries/node/workspace/');
 const { chromium } = req('playwright-core');
 const EXE = 'C:/Users/Administrator/AppData/Local/ms-playwright/chromium-1234/chrome-win64/chrome.exe';
-const PY = 'C:/Users/Administrator/AppData/Local/Programs/Python/Python310/python.exe';
-const ROOT = 'C:/Users/Administrator/Desktop/hmi/hmi-designer-v2';
+const PY = process.env.PYTHON || 'python';
+const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 const results = [];
@@ -251,6 +252,52 @@ ok('吸顶那一条是不透明背景 + 有层级（行从底下过不会透出�
 ok('吸顶那一条自带下边距 + 一条分隔线（吸住时和下面的行分得开）',
   parseFloat(sticky.padB) >= 6 && parseFloat(sticky.borderB) >= 1,
   JSON.stringify([sticky.padB, sticky.borderB]));
+
+/* ── 8. 大页面滚动保留重叠行，行距和滚动范围保持一致 ── */
+const large = await page.evaluate(async () => {
+  const { project } = window.app;
+  const page = project.currentPage();
+  const widgets = Array.from({ length: 3215 }, (_, i) => ({
+    id: 'large-' + i, name: '指示灯' + i, type: 'lamp',
+    x: (i % 60) * 16, y: Math.floor(i / 60) * 10, w: 16, h: 10, z: i,
+    bindings: { variable: 'bRun' },
+  }));
+  project.replaceData({ ...project.data, pages: [{ ...page, baseIds: [], widgets }] });
+  const wait = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  await wait();
+  const body = document.querySelector('#panel-list .panel-body');
+  const host = document.getElementById('wlRows');
+  const rows = () => [...host.querySelectorAll('.wl-item')];
+  const initial = rows();
+  const stride = initial[1].offsetTop - initial[0].offsetTop;
+  body.scrollTop = 1000 * stride;
+  await wait();
+  const keep = new Map(rows().map(row => [row.dataset.id, row]));
+  const height = body.scrollHeight;
+  body.scrollTop += 6 * stride;
+  await wait();
+  const next = rows();
+  const reused = next.filter(row => keep.get(row.dataset.id) === row).length;
+  const windowChanged = next.some(row => !keep.has(row.dataset.id));
+  const stableHeight = body.scrollHeight === height;
+  body.scrollTop = body.scrollHeight;
+  await wait();
+  const tail = rows().at(-1);
+  tail.click();
+  const selected = document.querySelector('#canvas .wd.selected')?.dataset.id;
+  const option = document.getElementById('listPageSel').selectedOptions[0];
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+  await wait();
+  return {
+    stride, rowCount: next.length, reused, windowChanged, stableHeight, last: tail.dataset.id, selected,
+    keptAfterMove: tail.isConnected && document.getElementById('listPageSel').selectedOptions[0] === option,
+  };
+});
+ok('3215 个控件时只渲染可视行，换窗口后复用重叠的行',
+  large.rowCount < 100 && large.windowChanged && large.reused > 5, JSON.stringify(large));
+ok('长清单滚动范围稳定，可以到达最后一行并定位控件',
+  large.stableHeight && large.last === 'large-3214' && large.selected === large.last, JSON.stringify(large));
+ok('方向键移动控件后，保留清单行和页面下拉选项', large.keptAfterMove);
 
 ok('全程无未捕获 JS 异常', errs.length === 0, errs.slice(0, 3).join(' | '));
 

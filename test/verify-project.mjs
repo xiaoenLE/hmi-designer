@@ -295,26 +295,48 @@ const s4 = await page.evaluate(() => window.__files.map(f => f.name));
 ok('另存为之后，「保存」跟着写到新文件上',
   s4[3] === '切割机-上位机-v2.json', JSON.stringify(s4));
 
-/* ══════ 5. 不支持覆盖的浏览器：退回下载，并说清楚（这件事只说一次） ══════ */
+/* ══════ 5. 没有文件选择器时，保存到浏览器；下载由独立菜单项触发 ══════ */
 await page.evaluate(async () => {
-  const st = (await import('/js/core/storage.js')).storage;
-  st.forgetFile();                       // 忘掉句柄，模拟"没有当前文件"
-  delete window.showSaveFilePicker;      // 模拟 Firefox / 局域网 IP 访问
+  const { storage } = await import('/js/core/storage.js');
+  storage.forgetFile();
+  delete window.showSaveFilePicker;
+  const save = storage.save.bind(storage);
+  window.__localSaveCalls = 0;
+  storage.save = (...args) => {
+    window.__localSaveCalls++;
+    return save(...args);
+  };
 });
-const [dl] = await Promise.all([page.waitForEvent('download'), clickSave()]);
-await sleep(400);
-const dlDlg = await dlgText();
-ok('拿不到文件权限时退回「下载一份」，文件名是 工程名.LE（不再带日期，方便手动覆盖同名文件）',
-  dl.suggestedFilename() === '切割机-上位机.LE', dl.suggestedFilename());
-ok('这种情况弹窗里明确说明是下载、以及怎么才能做到「保存=覆盖同一个文件」',
-  /下载/.test(dlDlg.body) && /127\.0\.0\.1/.test(dlDlg.body), dlDlg.body.slice(0, 140));
-await closeDlg();
-// 再说一次就不弹了（只在第一次解释）
-const [dl2] = await Promise.all([page.waitForEvent('download'), clickSave()]);
-await sleep(400);
-ok('这种浏览器下，第二次保存也不再弹窗（只状态栏提示）',
-  (await dlgText()).open === false && /已保存：/.test(await page.textContent('#stSave')),
-  `${dl2.suggestedFilename()} / ${await page.textContent('#stSave')}`);
+const downloads = [];
+const recordDownload = d => downloads.push(d.suggestedFilename());
+page.on('download', recordDownload);
+await menuClick('保存到浏览器');
+await page.waitForFunction(() => document.getElementById('stSave').textContent.startsWith('已保存到浏览器'));
+ok('没有文件选择器时，保存菜单立即刷新浏览器缓存', (await dlgText()).open === false);
+
+await page.fill('#projName', '外网编辑的工程');
+await page.keyboard.down('Control');
+try {
+  for (let i = 0; i < 4; i++) await page.keyboard.down('s');
+} finally {
+  await page.keyboard.up('s');
+  await page.keyboard.up('Control');
+}
+await page.waitForFunction(() => document.getElementById('stSave').textContent.startsWith('已保存到浏览器：外网编辑的工程'));
+const local = await page.evaluate(async () => {
+  const { storage } = await import('/js/core/storage.js');
+  return { name: (await storage.load())?.meta?.name, calls: window.__localSaveCalls };
+});
+ok('按住 Ctrl+S 只保存一次，提交输入框的新内容', local.calls === 2 && local.name === '外网编辑的工程');
+ok('通过菜单和快捷键保存时不触发下载', downloads.length === 0, JSON.stringify(downloads));
+
+const [dl] = await Promise.all([page.waitForEvent('download'), menuClick('下载工程文件')]);
+ok('明确选择下载时只下载一份当前工程',
+  dl.suggestedFilename() === '外网编辑的工程.LE' && downloads.length === 1
+  && (await page.textContent('#stSave')).startsWith('已发起下载'));
+page.off('download', recordDownload);
+await page.fill('#projName', '切割机-上位机');
+await page.locator('#projName').blur();
 
 /* ══════ 6. PLC 配置跟着工程走 ══════ */
 // 上一步把文件选择器删掉了（模拟不支持的浏览器）→ 这里装回来，继续测"保存/另存为"的正常路径
@@ -369,14 +391,14 @@ await page.setInputFiles('#fileImport', {
   name: '别人的工程.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(otherProj), 'utf8'),
 });
 await sleep(1200);
-const opened = await page.evaluate(() => ({
+const opened = await page.evaluate(async () => ({
   name: window.app.project.data.meta.name,
   pages: window.app.project.pages().map(p => p.name),
   vars: window.app.project.variables().map(v => v.name),
   alarms: window.app.project.alarms().length,
   nameInput: document.getElementById('projName').value,
   plc: window.app.project.data.meta.plc,
-  backup: (() => { try { return JSON.parse(localStorage.getItem('hmi-designer-prev-project-v1'))?.meta?.name || ''; } catch { return ''; } })(),
+  backup: (await import('/js/core/storage.js')).storage.backupInfo()?.name,
 }));
 ok('打开 json：工程被整份替换（页面/变量/报警/PLC 配置都按文件来）',
   opened.name === '别人的工程' && JSON.stringify(opened.pages) === JSON.stringify(['唯一页'])
@@ -416,13 +438,13 @@ ok('「新建工程…」开对话框（空白 / 演示 二选一 + 说明会替
   JSON.stringify(dlg));
 await page.click('#dlgOk');
 await sleep(500);
-const blank = await page.evaluate(() => ({
+const blank = await page.evaluate(async () => ({
   name: window.app.project.data.meta.name,
   pages: window.app.project.pages().length,
   vars: window.app.project.variables().length,
   canvasWidgets: document.querySelectorAll('#canvas .wd').length,
   nameInput: document.getElementById('projName').value,
-  backup: (() => { try { return JSON.parse(localStorage.getItem('hmi-designer-prev-project-v1'))?.meta?.name || ''; } catch { return ''; } })(),
+  backup: (await import('/js/core/storage.js')).storage.backupInfo()?.name,
 }));
 ok('空白工程：1 个空白页 + 变量表空的 + 画布上没控件',
   blank.pages === 1 && blank.vars === 0 && blank.canvasWidgets === 0, JSON.stringify(blank));
@@ -462,7 +484,7 @@ ok('「带示例的演示工程」：内置模板真的装进来了（多页 + �
 const autoInfo = await page.evaluate(async () => (await import('/js/core/storage.js')).storage.saveInfo());
 ok('saveInfo 报的是浏览器本地那份（键名 / 站点 / 体积都对得上）',
   autoInfo.key === 'hmi-designer-project-v1' && autoInfo.origin === `http://127.0.0.1:${PORT}`
-  && autoInfo.bytes > 0 && autoInfo.limitMb === 5,
+  && autoInfo.bytes > 0 && autoInfo.limitMb === 20,
   JSON.stringify({ key: autoInfo.key, origin: autoInfo.origin, mb: autoInfo.mb }));
 await page.click('#stSave');
 await sleep(300);
@@ -470,7 +492,7 @@ const saveInfoDlg = await dlgText();
 ok('点状态栏「已自动保存…」→ 弹出「存在哪」的说明（站点 + 键名 + 上限 + 只属于这个浏览器）',
   saveInfoDlg.open && saveInfoDlg.title === '自动保存存在哪？'
   && saveInfoDlg.body.includes(`http://127.0.0.1:${PORT}`) && /hmi-designer-project-v1/.test(saveInfoDlg.body)
-  && /5 MB/.test(saveInfoDlg.body) && /换浏览器/.test(saveInfoDlg.body),
+  && /20 MB/.test(saveInfoDlg.body) && /IndexedDB/.test(saveInfoDlg.body) && /换浏览器/.test(saveInfoDlg.body),
   saveInfoDlg.body.slice(0, 140));
 await closeDlg();
 await page.click('#btnProjMenu');
@@ -519,6 +541,70 @@ if (PORT === '8866') {
 }
 
 ok('全程没有未捕获 JS 异常', pageErrors.length === 0, pageErrors.slice(0, 3).join(' | '));
+
+/* ══════ 浏览器缓存升级、20 MB 边界和备份往返 ══════ */
+const cachePage = await browser.newPage();
+await cachePage.addInitScript(() => {
+  if (sessionStorage.getItem('legacy-seeded')) return;
+  const old = name => JSON.stringify({
+    meta: { name }, pages: [{ id: 'pgOld', type: 'page', widgets: [] }],
+  });
+  localStorage.setItem('hmi-designer-project-v1', old('旧缓存工程'));
+  localStorage.setItem('hmi-designer-prev-project-v1', old('旧缓存备份'));
+  sessionStorage.setItem('legacy-seeded', '1');
+});
+await cachePage.goto(`http://127.0.0.1:${PORT}/`, { waitUntil: 'networkidle' });
+await cachePage.waitForFunction(() => window.app?.project?.data);
+const migrated = await cachePage.evaluate(async () => {
+  const { storage } = await import('/js/core/storage.js');
+  return {
+    active: window.app.project.data.meta.name,
+    backup: storage.backupInfo()?.name,
+    oldCacheCleared: !localStorage.getItem('hmi-designer-project-v1')
+      && !localStorage.getItem('hmi-designer-prev-project-v1'),
+  };
+});
+ok('打开页面自动迁移旧工程和旧备份，确认写入后清除旧键',
+  migrated.active === '旧缓存工程' && migrated.backup === '旧缓存备份' && migrated.oldCacheCleared);
+
+const large = await cachePage.evaluate(async () => {
+  const { storage } = await import('/js/core/storage.js');
+  const { project } = window.app;
+  project.data.meta.name = '大工程';
+  project.data.meta.payload = '';
+  const baseline = new Blob([JSON.stringify(project.data)]).size;
+  project.data.meta.payload = 'a'.repeat(20 * 1024 * 1024 - baseline);
+  const savedAtLimit = await storage.cacheNow();
+  const bytes = storage.saveInfo().bytes;
+  project.data.meta.payload += 'b';
+  const savedOverLimit = await storage.cacheNow();
+  return { savedAtLimit, bytes, savedOverLimit, status: document.getElementById('stSave').textContent };
+});
+ok('按 UTF-8 字节数存满 20 MB，超出时提示保存工程文件',
+  large.savedAtLimit && large.bytes === 20 * 1024 * 1024 && !large.savedOverLimit && /超过 20 MB/.test(large.status));
+await cachePage.reload({ waitUntil: 'networkidle' });
+await cachePage.waitForFunction(() => window.app?.project?.data);
+const roundTrip = await cachePage.evaluate(async () => {
+  const { storage } = await import('/js/core/storage.js');
+  const { project } = window.app;
+  const restoredBytes = new Blob([JSON.stringify(project.data)]).size;
+  const name = project.data.meta.name;
+  const lastByte = project.data.meta.payload?.at(-1);
+  const backupName = (await storage.restoreBackup())?.meta?.name;
+  return { name, restoredBytes, lastByte, backupName, nextBackupName: storage.backupInfo()?.name };
+});
+ok('刷新恢复 20 MB 工程，超限写入没有覆盖原缓存',
+  roundTrip.name === '大工程' && roundTrip.restoredBytes === large.bytes && roundTrip.lastByte === 'a');
+ok('恢复旧备份后，原 20 MB 工程保留在上一份备份里',
+  roundTrip.backupName === '旧缓存备份' && roundTrip.nextBackupName === '大工程');
+await cachePage.reload({ waitUntil: 'networkidle' });
+await cachePage.waitForFunction(() => window.app?.project?.data);
+const swapped = await cachePage.evaluate(async () => {
+  const { storage } = await import('/js/core/storage.js');
+  return (await storage.restoreBackup())?.meta?.name;
+});
+ok('刷新后可恢复 20 MB 的上一份工程', swapped === '大工程');
+await cachePage.close();
 
 await browser.close();
 const fails = results.filter(r => r.startsWith('FAIL')).length;

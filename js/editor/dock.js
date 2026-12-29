@@ -145,7 +145,7 @@ function save() {
   if (!data) return;
   if (!data.layout || typeof data.layout !== 'object') data.layout = {};
   data.layout.dock = JSON.parse(JSON.stringify(layout));
-  project.touch();
+  project.touch({ variables: false, canvas: false });
 }
 
 const floatOf = id => layout.float.find(f => f.id === id);

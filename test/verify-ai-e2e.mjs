@@ -64,6 +64,18 @@ function fakeModel() {
       const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
       const jsonMode = body.response_format?.type === 'json_object';
       // 角色：第二轮（工具结果回灌）→ 说人话收尾
+      if (fake.scriptedRound) {
+        const calls = fake.scriptedRound(body);
+        if (!calls) {
+          delta({ content: '已按实际工程目标完成。' });
+          return finish('stop', { prompt_tokens: 100, completion_tokens: 12 });
+        }
+        delta({ tool_calls: calls.map(([name, args], index) => ({
+          index, id: 'call_scripted_' + fake.calls.length + '_' + index, type: 'function',
+          function: { name, arguments: JSON.stringify(args) },
+        })) });
+        return finish('tool_calls', { prompt_tokens: 100, completion_tokens: 12 });
+      }
       if (lastRole === 'tool') {
         for (const t of ['已建好页面「', fake.toolPayload.name, '」。']) delta({ content: t });
         return finish('stop', { prompt_tokens: 120, completion_tokens: 12 });
@@ -192,7 +204,7 @@ try {
   ok(fake.calls.some(c => c.body.stream === true), '后端用 stream:true 调模型');
   ok(fake.calls[0].body.thinking?.type === 'disabled', '关思维链参数 thinking:{type:"disabled"} 发出去了', fake.calls[0].body.thinking);
   const names = fake.calls[0].body.tools?.map(tool => tool.function.name) || [];
-  ok(names.includes('add_page') && names.length <= 6, '建页请求只携带页面所需工具', names);
+  ok(names.includes('add_page') && names.length <= 8 && !names.includes('add_widget'), '建页请求只携带页面所需工具', names);
 
   // ── 3. Ctrl+Z 撤销 ────────────────────────────────────────────────────────
   section('3. Ctrl+Z：AI 的改动一步撤销');
@@ -317,7 +329,80 @@ try {
   ok(tr.lang === 'en', 'setLang(en) 触发 i18n:lang 重画', tr.lang);
 
   // ── 5. 错误面：没 key 要给出可读错误 ──────────────────────────────────────
-  section('6. 收尾检查（控制台 / 网络）');
+
+  section('6. 复杂工程和不可用工具自动纠偏');
+  const fixture = await page.evaluate(async () => {
+    const T = await import('/js/editor/aiTools.js');
+    T.resetConversation();
+    const { project } = window.app;
+    const base = T.runTool('add_page', { name: '试验公共底', type: 'base' }).data.pageId;
+    const inherited = T.runTool('add_widget', { page: base, type: 'label', name: '公共底标记' }).data.widgets[0].id;
+    const io = T.runTool('add_page', { name: '试验 IO 监控', baseIds: [base] }).data.pageId;
+    const manual = T.runTool('add_page', { name: '试验手动操作' }).data.pageId;
+    const vars = Array.from({ length: 190 }, (_, i) => ({ name: 'AI点位' + i, address: '%MD' + (i * 2), type: 'dint' }));
+    project.data.variables.push(...vars);
+    project.commit('测试变量和页面清单');
+    return { base, inherited, io, manual };
+  });
+  const { base, inherited, io, manual } = fixture;
+  let stage = 0;
+  const flowStart = fake.calls.length;
+  fake.scriptedRound = () => {
+    stage++;
+    if (stage === 1) return [
+      ['get_project', {}], ['get_project', { page: io }],
+      ['get_project', { page: 'pg_wrong_snapshot', detail: 'full' }],
+    ];
+    if (stage === 2) return [
+      ['add_widget', { page: manual, type: 'button', name: '__probe__' }],
+      ['get_project', { page: manual, widgetId: '__probe__' }],
+    ];
+    if (stage === 3) return [
+      ['add_widget', { page: manual, type: 'button', name: '__probe__' }],
+      ['add_widget', { page: manual, type: 'button', name: '实用按钮' }],
+      ['load_tools', { groups: ['vars', 'scripts', 'alarms'] }],
+    ];
+    if (stage === 4) return [
+      ['add_widget', { page: '试验手动操作', type: 'button', name: '实用按钮' }],
+      ['list_vars', { query: 'AI点位189' }],
+      ['list_vars', {}], ['list_scripts', {}], ['list_alarms', {}],
+    ];
+    return null;
+  };
+  const result = await page.evaluate(async () => {
+    const { runAssistant } = await import('/js/editor/aiTools.js');
+    return await new Promise(resolve => {
+      const timer = setTimeout(() => resolve({ error: '测试超时' }), 25000);
+      const finish = value => { clearTimeout(timer); resolve(value); };
+      runAssistant({ text: '处理一下', mode: 'project', handlers: {
+        onDone: info => finish({ content: info.content }),
+        onError: error => finish({ error }),
+      } });
+    });
+  });
+  fake.scriptedRound = null;
+  const flow = fake.calls.slice(flowStart).map(call => call.body);
+  const toolResults = i => (flow[i]?.messages || []).filter(m => m.role === 'tool').map(m => JSON.parse(m.content || '{}'));
+  const overview = toolResults(1);
+  const probe = toolResults(2);
+  const writes = toolResults(3);
+  const last = toolResults(4);
+  ok(!result.error && flow.length === 5, '混合失败、动态补工具后正常完成', result);
+  ok(overview.some(r => r.ok && r.data?.pages?.some(p => p.id === manual) && r.data.varCount >= 190),
+    '190 个变量的工程清单仍保留真实页面 ID');
+  ok(overview.some(r => r.data?.pageId === io && r.data.widgets.some(row => row.includes(inherited) && row.includes(base))),
+    '使用公共底的页面能读出控件和实际所属页');
+  ok(overview.some(r => !r.ok && r.pages?.some(p => p.id === manual)), '无效页面返回结构化真实页面候选');
+  ok(flow[1] && flow[2] && !flow[1].tools.some(t => t.function.name === 'add_widget') && flow[2].tools.some(t => t.function.name === 'add_widget')
+    && probe.some(r => r.ok && /本轮未执行/.test(r.summary)), '需要的控件工具在下一轮加载，原调用未执行');
+  ok(probe.some(r => r.ok && r.data?.pageId === manual && r.data?.note?.includes('真实控件')), '探测控件引用自动返回页面清单');
+  ok(writes.some(r => !r.ok && /试探/.test(r.error)), '已开放后仍拦住创建占位探测控件');
+  const actual = await page.evaluate(id => window.app.project.getPage(id).widgets.map(w => w.name), manual);
+  ok(actual.join(',') === '实用按钮', '相同写入不会重复创建，且没有探测控件', actual);
+  ok(last.some(r => r.data?.variables?.some(v => v.name === 'AI点位189')), '变量筛选可查到清单尾部真实变量');
+  ok(last.some(r => r.data?.variables?.length && r.data.nextOffset > 0), '完整变量清单超预算时可继续翻页');
+
+  section('7. 收尾检查（控制台 / 网络）');
   const errs = await page.evaluate(() => (window.__appErrors || []).slice());
   ok(errs.length === 0, 'window.__appErrors 为空', errs);
   const realBad = bad.filter(b => !/favicon|net::ERR_ABORTED/.test(b));

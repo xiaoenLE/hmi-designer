@@ -161,7 +161,10 @@ export const aiClient = {
 
 - `assistantMode(text, mode)` 在「自动」下识别组态指令和问答。手动选择「聊天」或「工程」覆盖自动判断。
 - 聊天请求发送简短提示词、本轮问题和最近的聊天记录。请求省略 `tools` 和 `tool_choice`，工程快照和工程模式的历史留在本地。手动添加的附件可以随本条消息发送。
-- 工程请求使用 `pickTools(text)` 按页面、控件、变量、脚本、报警和布局选择工具。未能定位任务对象时，工程模式可使用全部工具。`buildSystemPrompt(tools)` 按需附控件索引和脚本 API。`projectBrief()` 在发送时读取工程名、画布、当前页、选中控件和删除开关。
+- 工程任务首轮只发送基础工具与识别出的类别。整页设计会预先加载页面、控件和排版工具。任务中需要其他类别时，可调用 `load_tools`，下一轮获得相应定义。如果模型提前调用了尚未加载的已知工具，助手补充定义并等下一轮按参数调用。
+- 工程清单压缩后保留真实页面名和 ID。页面读取会标明继承控件的公共底 ID。页面、控件、变量、脚本和报警清单可用 `query` 筛选，并用 `nextOffset` 继续读取。遇到无效引用，工具返回实际候选和查询方式，修改时使用确定的 ID。
+- 助手会拦住临时探测写入，并避免在一次任务中重复创建相同对象。连续三轮没有取得新结果才停止，已成功的改动保留。
+- 工程请求使用 `pickTools(text)` 按页面、控件、变量、脚本、报警和布局选择工具。未能定位任务对象时，工程模式从基础定位工具开始。`buildSystemPrompt(tools)` 按需附控件索引和脚本 API。`projectBrief()` 在发送时读取工程名、画布、当前页、选中控件和删除开关。
 - `runAssistant({text, mode, handlers})` 返回 `{cancel}`。仅执行本轮公布的工具。按模型给出的顺序执行，工具修改通过工程 API 进入撤销栈。删除仍由用户开关控制。
 - 两种模式的上下文各自取最近会话，从最近六次提问中按 3600 字符预算选取。工程历史沿用最近的任务和简短执行摘要。工具调用与返回值仅用于当前任务，保留最近六个完整批次并按约 9000 字符裁剪，始终保留最新批次和本次用户指令。
 - 当前任务的工具结果通过 `compactToolMessage()` 精简后发送，面板使用原始执行结果。删除整批旧消息时保留简短摘要和 `assistant.tool_calls` 与 `tool` 消息的一一对应。重复读取使用仍在上下文里的结果，工程修改后可重新查询。
@@ -202,13 +205,13 @@ export function applyPairs(lang, pairs) -> {filled, skipped, unknown}
 - 保留 `{0}`、`{name}`、`%s`、数字、单位、英文缩写（PLC/HMI/OPC UA）；品牌名不译；界面用词精简（按钮文字不超原文长度 +30%）；
 - 同一原文只出现一次；不确定的保留原文；不输出解释。
 
-## 7. 工具清单（最终版，27 个）
+## 7. 工具清单（28 个）
 
 | # | 工具 | 参数（必填加粗） | 说明 |
 |---|---|---|---|
-| 1 | `get_project` | `page?` | 概览；给 page 时附该页完整控件 |
+| 1 | `get_project` | `page? widgetId? detail? query? offset? limit?` | 概览、含公共底的页面控件或指定控件 |
 | 2 | `get_widget_catalog` | `type?` | 30 个控件目录（无参=概览，给 type=全属性） |
-| 3 | `list_pages` | — | 页面清单 |
+| 3 | `list_pages` | `query? offset? limit?` | 页面清单 |
 | 4 | `add_page` | **name** `type?` `title?` `popupW?` `popupH?` `baseIds?` | 新建页面 |
 | 5 | `update_page` | **page** `name?` `title?` `showClose?` `popupW?` `popupH?` `baseIds?` | 改页面 |
 | 6 | `delete_page` | **page** **confirm** | 删除页面 |
@@ -217,11 +220,11 @@ export function applyPairs(lang, pairs) -> {filled, skipped, unknown}
 | 9 | `update_widget` | `page?` `ids?` `name?` `props?` `x?` `y?` `w?` `h?` `locked?` `variable?` `channels?` `actions?` `all?` | 改控件（选择器：ids / name / all） |
 | 10 | `delete_widgets` | `page?` `ids` **confirm** | 删控件 |
 | 11 | `select_widgets` | `ids` | 在画布上选中（高亮反馈） |
-| 12 | `list_vars` | — | 变量表 |
+| 12 | `list_vars` | `query? offset? limit?` | 变量表 |
 | 13 | `add_vars` | **vars** `overwrite?` | 批量加变量 |
 | 14 | `update_var` | **name** `type?` `address?` `value?` `len?` `retain?` | 改变量 |
 | 15 | `delete_vars` | **names** **confirm** | 删变量 |
-| 16 | `list_scripts` | — | 脚本清单（不含 code？含 code 前 400 字） |
+| 16 | `list_scripts` | `query? offset? limit?` | 脚本清单，含代码摘要 |
 | 17 | `add_script` | **name** **trig** **code** `ms?` `variable?` `op?` `value?` `enabled?` | 新建脚本 |
 | 18 | `update_script` | **id** `…同上任意` | 改脚本 |
 | 19 | `delete_script` | **id** **confirm** | 删脚本 |
@@ -235,13 +238,14 @@ export function applyPairs(lang, pairs) -> {filled, skipped, unknown}
 |---|---|---|---|
 | 25 | `apply_layout_recipe` | **recipe** `page?` `title?` `subtitle?` `tag?` `kpis?` `values?` `units?` | 套版式骨架：`overview` 总览（标题条+左大卡+右入口卡+底部条）/ `dashboard` 看板（标题条+3 KPI 卡+趋势卡+报警卡）/ `control` 操作（标题条+左设备区+右四大按钮+底部状态条）。坐标已按 8px 栅格排好；实现里用 `batchCommit` 把 `project.addWidget` 的多次 commit 合成 **1 步撤销** |
 | 26 | `tidy_layout` | `page?` | 全部控件 snap 到 8px、clamp 进画布、同行（y 差 ≤6）对齐、重叠按「下→右→上→左→左上扫描空位」推开；只 `touch`，最后 commit 一次 |
-| 27 | `inspect_layout` | `page?` | 只读自检：出界/重叠 = error，没对齐栅格/字号越界/颜色>6/字号>4/控件>18 = warn；**永远 `ok:true`**（信息性工具，模型读 issues 自己修） |
+| 27 | `inspect_layout` | `page?` | 只读自检：出界/重叠 = error，没对齐栅格/字号越界/颜色>6/字号>4/控件>18 = warn；找到页面后返回 `issues`。 |
+| 28 | `load_tools` | **groups** | 为本次任务补充页面、控件、变量、脚本、报警或排版工具定义 |
 
 实现注意：`rectHit` 把「完全包含」（卡片底框 vs 卡内控件）判为**不撞**，只有部分相交才算重叠；否则每个卡片都会和卡内控件互相报错。
 
 执行器要点：
 
-- 页面/控件/变量/脚本/报警的查找统一支持 **id 或名字**（`project.pages()` 里按 `name` 或 `id` 匹配；重名取第一个并 warn）。
+- 页面和控件优先用 ID，也接受唯一名称。重名时需用候选结果中的真实 ID。在页面专属操作中使用控件的所属页。
 - `add_widget`：`project.addWidget(type,x,y)` → 再 `project.updateWidgetProp(id,'w',w)` 等；props 合并前用 def 的 `props` 白名单 + `defaults` 过滤未知键（未知键写 warning 返回给模型）。
 - `channels`（trend/xyplot 多通道）→ `project.updateWidgetProp(id,'variables',arr)` 或按 def 的变量槽属性。`actions` 按点击顺序替换。跳转使用 `{type:"gotoPage",params:{page:"页面名或ID"}}`，赋值使用 `{type:"setValue",params:{variable:"变量名",value:0}}`。参数无效时保留原动作。
 - 每个执行器返回 `{ok, summary, data?, warnings?}`；失败返回 `{ok:false, error}`（不要抛异常，模型要能看到错误并重试）。

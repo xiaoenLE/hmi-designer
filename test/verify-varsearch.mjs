@@ -19,7 +19,7 @@ import { installPageShim, installNodeFetchPatch } from './_wsfetch.mjs';
 const req = createRequire('C:/Users/Administrator/.workbuddy/binaries/node/workspace/');
 const { chromium } = req('playwright-core');
 const EXE = 'C:/Users/Administrator/AppData/Local/ms-playwright/chromium-1234/chrome-win64/chrome.exe';
-const PY = 'C:/Users/Administrator/AppData/Local/Programs/Python/Python310/python.exe';
+const PY = process.env.PYTHON || 'python';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -404,6 +404,83 @@ const menu = await page.evaluate(async () => {
 });
 ok('变量行右键菜单有「查找引用」「替换成别的变量」',
   menu.some(t => /查找引用/.test(t)) && menu.some(t => /替换成别的变量/.test(t)), JSON.stringify(menu.slice(0, 8)));
+
+/* ═══════════ 4. 查控件文本：同名文字各自可定位，变量替换入口仍可用 ═══════════ */
+await page.evaluate(async ({ page: pageId, base, btn, baseLamp }) => {
+  const { project } = window.app;
+  project.setCurrentPage(pageId);
+  project.updateWidgetField(btn, 'name', '主轴命令按钮');
+  project.updateWidgetProp(btn, 'offText', '相同提示 <速度>');
+  const label = project.addWidget('label', 150, 150);
+  project.updateWidgetProp(label.id, 'text', '相同提示 <速度>');
+  const select = project.addWidget('select', 200, 200);
+  project.updateWidgetProp(select.id, 'items', '自动档=内部编码001=#ffffff');
+  project.setCurrentPage(base);
+  project.updateWidgetProp(baseLamp, 'text', '公共底状态');
+  project.setCurrentPage(pageId);
+  project.commit('控件文本测试');
+  project.data.meta.i18n = { default: 'zh-CN', langs: [{ code: 'en', label: 'English' }],
+    dict: { en: { 公共底状态: 'Common status text' } } };
+  (await import('/js/core/i18n.js')).setLang('en');
+}, ids);
+await page.keyboard.press('Control+f');
+await page.check('#vsWidgetText');
+const searchText = async (q) => {
+  await page.fill('#vsQ', q);
+  await page.press('#vsQ', 'Enter');
+};
+const textRows = () => page.locator('#vsOut .vs-text-hit');
+await searchText('相同提示');
+ok('勾选控件文本后，按钮和标签的同一文字分别列出',
+  await textRows().count() === 2 && (await textRows().first().textContent()).includes('<速度>'));
+ok('文本模式隐藏变量替换入口',
+  await page.locator('#vsReplace').isHidden());
+await searchText('主轴命令按钮');
+ok('按控件名称也能找到对应控件',
+  await textRows().count() === 1 && (await textRows().first().textContent()).includes('控件名称'));
+await searchText('自动档');
+ok('按下拉选项的显示文字查找',
+  await textRows().count() === 1 && (await textRows().first().textContent()).includes('选项'));
+await searchText('内部编码001');
+ok('下拉选项的内部值不算文本命中', await textRows().count() === 0);
+await searchText('Common status text');
+ok('当前显示语言的译文也能找到公共底控件',
+  await textRows().count() === 1 && (await textRows().first().textContent()).includes('公共底「底1」'));
+await textRows().first().getByRole('button', { name: /定位/ }).click();
+await page.waitForFunction(({ base, baseLamp }) => window.app.project.currentId === base
+    && document.querySelector('#canvas .wd.selected')?.dataset.id === baseLamp, ids);
+ok('点击文本结果定位到对应页面及控件', await page.locator('#dlgMask').isHidden());
+await page.keyboard.press('Control+f');
+ok('再次打开记住文本模式和关键词',
+  await page.locator('#vsWidgetText').isChecked() && (await page.inputValue('#vsQ')) === 'Common status text');
+await page.uncheck('#vsWidgetText');
+await searchText('rSpeed');
+ok('取消勾选返回变量引用和替换',
+  await page.locator('#vsReplace').isVisible() && await page.locator('#vsOut .vs-var[data-v="rSpeed"]').count() === 1);
+await page.click('#dlgCancel');
+
+await page.evaluate(async () => {
+  const { project } = window.app;
+  const p = project.currentPage();
+  const extra = Array.from({ length: 105 }, (_, i) => ({
+    id: 'text-search-' + i, name: '批量标签' + i, type: 'label',
+    x: 10, y: 10, w: 80, h: 30, z: i, props: { text: '批量命中文字' },
+  }));
+  p.widgets.push(...extra);
+  project.commit('分页测试');
+});
+await page.keyboard.press('Control+f');
+await page.check('#vsWidgetText');
+await searchText('批量命中');
+ok('大量文本结果分批渲染并显示总数',
+  await textRows().count() === 100 && (await page.locator('#vsOut .vs-sum').textContent()).includes('105'));
+await page.getByRole('button', { name: '下一页', exact: true }).click();
+ok('第二页结果仍可查看和定位',
+  await textRows().count() === 5 && (await textRows().last().textContent()).includes('批量标签104'));
+await page.click('#dlgCancel');
+await page.evaluate(async () => (await import('/js/editor/varSearch.js')).openVarSearch('rSpeed', { focusReplace: true }));
+ok('明确从变量入口打开时使用变量模式',
+  !(await page.locator('#vsWidgetText').isChecked()) && await page.locator('#vsReplace').isVisible());
 
 ok('全程无未捕获 JS 异常', errs.length === 0, errs.slice(0, 3).join(' | '));
 

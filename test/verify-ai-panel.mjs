@@ -114,13 +114,15 @@ function fakeModel() {
       }
       // 第二轮（工具结果回灌）→ 说人话收尾
       if (mode === 'fail' && hasTools) {
-        // 失败剧本：一直调用一个不存在的工具 —— 验"连续失败会纠偏、到第 5 次停手"
+        // 不同失败连续出现时，也应停止没有进展的循环。
         const n = msgs.filter(m => m.role === 'tool').length;
-        const args = JSON.stringify({ ids: ['x' + n] });
+        const [name, input] = [['no_such_tool', {}], ['get_project', { page: 'pg_does_not_exist' }],
+          ['list_pages', ['invalid argument']]][n % 3];
+        const args = JSON.stringify(input);
         chunk({
           choices: [{
             index: 0,
-            delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_x' + n, type: 'function', function: { name: 'no_such_tool', arguments: '' } }] },
+            delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_x' + n, type: 'function', function: { name, arguments: '' } }] },
             finish_reason: null,
           }],
         });
@@ -147,9 +149,11 @@ function fakeModel() {
         fake.manyTimes = (fake.manyTimes || 0) + 1;
         const done = fake.manyTimes;
         if (done <= 16) {
-          const types = ['button', 'lamp', 'label', 'rect', 'trend', 'gauge', 'bar', 'pipe', 'table', 'select'];
-          const a = types[done % types.length];
-          const b = types[(done + 1) % types.length];
+          const types = ['button', 'lamp', 'label', 'rect', 'trend', 'gauge', 'bar', 'pipe', 'table', 'select', 'number',
+            'image', 'stateImage', 'clock', 'timer', 'alarmBar', 'alarmList', 'alarmHistory', 'xyplot', 'shift', 'recipe', 'recipeEditor',
+            'slider', 'switch', 'multiPosition', 'line', 'arrow', 'circle', 'paramTable', 'barcode', 'input', 'value'];
+          const a = types[(done - 1) * 2];
+          const b = types[(done - 1) * 2 + 1];
           chunk({
             choices: [{
               index: 0,
@@ -163,9 +167,8 @@ function fakeModel() {
               finish_reason: null,
             }],
           });
-          // 带唯一 _r：否则同样的 {type} 会被重复读取保护判成"重复查询"，历史就压不起来了
-          const argsA = JSON.stringify({ type: a, _r: done });
-          const argsB = JSON.stringify({ type: b, _r: done });
+          const argsA = JSON.stringify({ type: a });
+          const argsB = JSON.stringify({ type: b });
           for (let i = 0; i < Math.max(argsA.length, argsB.length); i += 9) {
             const tc = [];
             if (i < argsA.length) tc.push({ index: 0, function: { arguments: argsA.slice(i, i + 9) } });
@@ -353,7 +356,7 @@ try {
 
   const projectCalls = fake.calls.slice(projectStart);
   const defs = projectCalls[0]?.body.tools?.map(tool => tool.function.name) || [];
-  ok(projectCalls.length === 2 && defs.length <= 6 && defs.includes('add_page'), '建页走两次模型请求，仅下发页面工具', defs);
+  ok(projectCalls.length === 2 && defs.length <= 8 && defs.includes('add_page') && !defs.includes('add_widget'), '建页走两次模型请求，包含页面和基础定位工具', defs);
   fake.mode = 'md';
   const chatStart = fake.calls.length;
   await page.fill('#aiInput', '你好，怎么选择数值控件？');
@@ -605,10 +608,13 @@ try {
   const toolMsgs = (fake.calls[fake.calls.length - 1]?.body?.messages || []).filter(m => m.role === 'tool');
   ok(toolMsgs.length === 5, '第 2 次请求里回灌了 5 条工具结果', toolMsgs.length);
   ok(toolMsgs.every(m => String(m.content).length < 1200), '工具结果进历史前被瘦身（每条 < 1200 字）', toolMsgs.map(m => String(m.content).length));
-  // 属性键名列表只关心"是数组、里面是键名"，别绑定具体第一个键：2.1.17 起 alarmBar 的第一项
-  // 从 joinAll 变成了 levelFilter（报警等级筛选），写死 joinAll 的话每次加属性都会红。
-  ok(toolMsgs.some(m => /alarmBar/.test(String(m.content)) && /"props":\["/.test(String(m.content))), '控件目录只留 type/尺寸/属性键名，去掉 label/options', String(toolMsgs[0]?.content || '').slice(0, 160));
-  ok(!toolMsgs.some(m => /"label"/.test(String(m.content))), '控件目录里冗长的 label/options 没进历史', '');
+  const catalogs = toolMsgs.map(m => JSON.parse(m.content).data);
+  const alarmCatalog = catalogs.find(data => data?.type === 'alarmBar');
+  ok(alarmCatalog?.props.some(p => p.key && p.type), '控件目录保留属性键和参数类型', alarmCatalog?.props.slice(0, 2));
+  const properties = catalogs.flatMap(data => data?.props || []);
+  ok(properties.some(p => p.key === 'timeFmt' && p.options?.length > 0)
+    && !properties.some(p => Object.hasOwn(p, 'label')),
+    '控件目录保留可用的枚举值，省略展示标签');
   fake.mode = 'tool';
   fake.pageName = 'AI测试页2';
 
@@ -644,10 +650,10 @@ try {
   for (let i = 0; i < 60; i++) {
     await sleep(400);
     gotErr = await page.$eval('.ai-msg.assistant .ai-err', el => el.textContent.replace(/\s+/g, ' ').trim()).catch(() => '');
-    if (/连续 \d+ 次工具调用都失败/.test(gotErr)) break;
+    if (/连续 \d+ 轮没有进展/.test(gotErr)) break;
   }
-  ok(/连续 3 次工具调用都失败了/.test(gotErr), '同类错误连续 3 批后停手并说明原因', gotErr.slice(0, 120));
-  ok(/换个说法|指定要处理/.test(gotErr), '停下时给出可操作的修改建议', gotErr.slice(0, 200));
+  ok(/连续 3 轮没有进展/.test(gotErr), '不同错误连续三批没有进展时停止并说明原因', gotErr.slice(0, 120));
+  ok(/按当前提供的工具参数/.test(gotErr), '停下时给出可操作的修改建议', gotErr.slice(0, 200));
   const sendEnabled = await page.evaluate(() => !(document.getElementById('aiSendBtn') || {}).disabled);
   ok(sendEnabled, '停手后发送按钮恢复可用（不是卡死状态）', sendEnabled);
   const badCards = await page.$$eval('.ai-tool.bad', els => els.filter(el => el.offsetParent !== null).length);
@@ -754,7 +760,7 @@ try {
   ok(await page.locator('#aiTaskStatus').textContent() === '已停止 · 达到回复长度上限', '模型截断回复时显示长度上限');
   fake.mode = 'tool';
 
-  // ── 14. 不思考时原地打转：重复查询被去重、连续 3 轮停手并建议开思考 ───────
+  // ── 14. 不思考时原地打转：重复查询被去重、连续 3 轮没有进展时停止 ───────
   section('14. 重复读取保护（thinking=disabled 反复读同一内容）');
   fake.mode = 'repeat';
   fake.repeatTimes = 0;
@@ -768,8 +774,8 @@ try {
     errText = await page.$eval('.ai-msg.assistant:last-of-type .ai-err, .ai-err', el => el.textContent.trim()).catch(() => '');
     if (/重复/.test(errText)) break;
   }
-  ok(/重复查同一批内容/.test(errText), '连续重复读取 → 停手并说明原因', errText.slice(0, 120));
-  ok(/思考过程/.test(errText) && /auto|交给模型/.test(errText), '停手时建议打开思考过程(auto)', errText.slice(-120));
+  ok(/反复请求相同的查询/.test(errText), '连续重复读取 → 停手并说明原因', errText.slice(0, 120));
+  ok(/选中目标|准确的页面/.test(errText), '停下时提示提供真实工程目标', errText.slice(-120));
   ok(fake.repeatTimes <= 4, '没有无限打转（≤4 轮就停）', fake.repeatTimes);
   const dupSums = await page.$$eval('.ai-tool-sum', els => els.map(e => e.textContent.trim()).filter(s => s));
   ok(dupSums.some(s => /已经执行过|重复/.test(s)) || dupSums.length >= 2, '重复查询的卡片能看到"已执行过"', dupSums.slice(0, 4));

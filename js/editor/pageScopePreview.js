@@ -43,6 +43,5 @@ export function editorPageVarNames(pageId) {
   }));
   // 报警条件变量：不采它，报警在别的页面上就不会触发
   project.alarms().forEach(a => { if (a.enabled !== false && a.variable) names.add(a.variable); });
-  const known = new Set(project.variables().map(v => v.name));
-  return [...names].filter(n => known.has(n));
+  return [...names].filter(n => project.getVariable(n));
 }

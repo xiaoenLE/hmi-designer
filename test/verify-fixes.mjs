@@ -25,12 +25,17 @@ const pageErrors = [];
 page.on('pageerror', e => pageErrors.push(String(e)));
 
 async function boot() {
-  // ⚠ 先清掉本机存档再打开：boot 的意图是"回到演示工程"。
-  //   不清的话，上一节 replaceData 写进 localStorage 的残缺工程会被读回来 ——
-  //   下面按 pg_main / btn_popup 找控件的用例全落空（本项目里踩过）。
+  // 各用例从演示工程开始，清掉网站的工程缓存和界面偏好。
   await page.goto(URL, { waitUntil: 'networkidle' });
+  await page.waitForFunction(() => window.app?.project?.data);
   await page.evaluate(() => {
     for (const k of Object.keys(localStorage)) if (k.startsWith('hmi-')) localStorage.removeItem(k);
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.deleteDatabase('hmi-designer');
+      request.onsuccess = resolve;
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => reject(new Error('测试缓存无法清除'));
+    });
   });
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForFunction(() => window.app?.project?.data);
@@ -64,13 +69,14 @@ const persisted = await page.evaluate(async () => {
   window.app.project.replaceData(d);
   window.app.project.commit('t');
   await new Promise(r => setTimeout(r, 1400));   // 等自动保存 debounce
-  return JSON.parse(localStorage.getItem('hmi-designer-project-v1') || '{}')?.meta?.name;
+  const { storage } = await import('/js/core/storage.js');
+  return (await storage.load())?.meta?.name;
 });
 await page.reload({ waitUntil: 'networkidle' });
 await page.waitForFunction(() => window.app?.project?.data);
 const keepName = await page.evaluate(() => window.app.project.data.meta.name);
 ok('刷新后用户工程未被演示工程覆盖', persisted === '用户自己的工程' && keepName === '用户自己的工程',
-  `localStorage=${persisted} 刷新后=${keepName}`);
+  `本机缓存=${persisted} 刷新后=${keepName}`);
 
 /* ══════ 2. 残缺工程 JSON 不炸（normalize 补结构） ══════ */
 const norm = await page.evaluate(() => {

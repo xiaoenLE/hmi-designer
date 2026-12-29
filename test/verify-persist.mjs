@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 // verify-persist.mjs — 「换个浏览器 / 换个地址打开，东西还在吗？」
 // 背景：客户机上一体机/PyWebView **每次打开都是新的浏览器 profile**（localStorage 空的），
 //       127.0.0.1 与局域网 IP 打开也各自一份 localStorage。所以真正该落盘的东西必须存服务器。
@@ -20,8 +21,8 @@ import { installPageShim, installNodeFetchPatch } from './_wsfetch.mjs';
 const req = createRequire('C:/Users/Administrator/.workbuddy/binaries/node/workspace/');
 const { chromium } = req('playwright-core');
 const EXE = 'C:/Users/Administrator/AppData/Local/ms-playwright/chromium-1234/chrome-win64/chrome.exe';
-const PY = 'C:/Users/Administrator/AppData/Local/Programs/Python/Python310/python.exe';
-const ROOT = 'C:/Users/Administrator/Desktop/hmi/hmi-designer-v2';
+const PY = process.env.PYTHON || 'python';
+const ROOT = fileURLToPath(new URL('../', import.meta.url));
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 const results = [];
@@ -254,11 +255,7 @@ await D.page.evaluate(async () => {
   project.data.meta.name = '本机改过的工程';
   project.commit('改名');
 });
-// 等自动保存（800ms 防抖）落进浏览器缓存，再刷新 —— 刷新太早本地这份还没写下去
-await waitFor(async () => D.page.evaluate(() => {
-  try { return JSON.parse(localStorage.getItem('hmi-designer-project-v1') || '{}')?.meta?.name === '本机改过的工程'; }
-  catch { return false; }
-}), 4000);
+// 直接刷新，验证防抖期间离开页面也会提交最新工程。
 await D.page.reload({ waitUntil: 'domcontentloaded' });
 await D.page.waitForFunction(() => window.app?.project?.data);
 await sleep(300);

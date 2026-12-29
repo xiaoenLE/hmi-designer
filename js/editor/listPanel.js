@@ -38,14 +38,18 @@ const TYPE_FAMILY = {
 
 let viewingPageId = null;
 let selectedIds = new Set();
-let viewingBases = [];           // 当前查看的这一页套的各层公共底（可多层；清单里把它们那几层也列出来）
-let viewingBaseIds = new Set();  // 那些层上的控件 id（点行 → 跳到对应的底页去改）
-let baseOfWidget = new Map();    // 控件 id → 它属于哪一层公共底（跳转用）
+const baseOfWidget = new Map();  // 控件 id → 所属公共底
+let pageOptions = '';
+let renderQueued = false;
 
 export function initListPanel() {
   document.getElementById('listPageSel').addEventListener('change', e => {
     viewingPageId = e.target.value;
-    render();
+    scheduleRender();
+  });
+  document.getElementById('widgetList').addEventListener('click', e => {
+    const row = e.target.closest('.wl-item');
+    if (row) locate(row.dataset.id, { raw: e.altKey });
   });
   // 「隐藏名称」：清单里只留 类型徽章 + 配置，行更短、扫得更快（名字鼠标悬停还有）
   const hnBtn = document.getElementById('listHideName');
@@ -75,12 +79,15 @@ export function initListPanel() {
       hideBase = !hideBase;
       try { localStorage.setItem(HIDE_BASE_KEY, hideBase ? '1' : '0'); } catch { /* 忽略 */ }
       paintBase();
-      render();
+      scheduleRender();
     });
     paintBase();
   }
-  bus.on('project:changed', render);
-  bus.on('page:current', () => { viewingPageId = project.currentId; render(); });
+  bus.on('project:changed', change => {
+    if (!change?.viewOnly && change?.canvas !== false && change?.list !== false) scheduleRender();
+  });
+  bus.on('page:current', () => { viewingPageId = project.currentId; scheduleRender(); });
+  bus.on('plc:protocol', scheduleRender);
   // 画布选中变化 → 清单里对应行高亮（标记"我之前点了哪个"）
   bus.on('selection:changed', d => {
     selectedIds = new Set(d.ids || []);
@@ -96,28 +103,50 @@ function updateHighlight() {
   });
 }
 
+// 同一步操作可能同时发出当前页和工程变更事件，集中处理一次。
+function scheduleRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  queueMicrotask(() => {
+    renderQueued = false;
+    render();
+  });
+}
+
 function render() {
   const sel = document.getElementById('listPageSel');
   if (!sel) return;
-  // 下拉（保序，标注页/弹/底）：页面也可能很多，超过 200 页就不逐页列了（换成定位提示）
-  const pages = project.pages();
-  const tag = p => (p.type === 'popup' ? '[弹]' : p.type === 'base' ? '[底]' : '[页]');
-  sel.innerHTML = (pages.length > 200 ? pages.slice(0, 200) : pages).map(p =>
-    `<option value="${p.id}" ${p.id === viewingPageId ? 'selected' : ''}>${tag(p)} ${esc(p.name)}（${p.widgets.length}）</option>`
+  let page = project.getPage(viewingPageId);
+  if (!page) {
+    viewingPageId = project.currentId;
+    page = project.currentPage();
+  }
+
+  const pages = project.pages().slice(0, 200);
+  const tag = p => p.type === 'popup' ? '[弹]' : p.type === 'base' ? '[底]' : '[页]';
+  const options = pages.map(p =>
+    `<option value="${esc(p.id)}">${tag(p)} ${esc(p.name)}（${p.widgets.length}）</option>`
   ).join('');
-  if (!project.getPage(viewingPageId)) viewingPageId = project.currentId;
+  if (options !== pageOptions) {
+    sel.innerHTML = options;
+    pageOptions = options;
+  }
+  const displayed = pages.some(p => p.id === viewingPageId) ? viewingPageId : pages[0]?.id || '';
+  if (sel.value !== displayed) sel.value = displayed;
 
-  const page = project.getPage(viewingPageId);
   const list = document.getElementById('widgetList');
-  if (!page) return;
-
-  // 套了公共底（可多层）→ 清单里把它们那几层也列出来（带「底」标记，点一下跳到对应的底页去改）；
-  // 顶上「底」那个开关按下去就只列这一页自己的控件（底是公共的东西，改要去底页改）
-  viewingBases = hideBase ? [] : project.basesOf(page);
-  viewingBaseIds = new Set();
-  baseOfWidget = new Map();
-  viewingBases.forEach(b => b.widgets.forEach(w => { viewingBaseIds.add(w.id); baseOfWidget.set(w.id, b); }));
-  const items = hideBase ? page.widgets : project.renderWidgets(page);
+  baseOfWidget.clear();
+  const baseItems = [];
+  if (page && !hideBase) {
+    for (const base of project.basesOf(page)) {
+      for (const widget of base.widgets) {
+        baseOfWidget.set(widget.id, base);
+        baseItems.push(widget);
+      }
+    }
+  }
+  const ownItems = page?.widgets || [];
+  const items = baseItems.length ? baseItems.concat(ownItems) : ownItems;
 
   if (!items.length) {
     if (vl) { vl.destroy(); vl = null; }
@@ -136,7 +165,10 @@ function buildList(list) {
   vl = createVList({
     scroller: list.closest('.panel-body') || list,
     host: list.querySelector('#wlRows'),
-    rowH: 26,
+    // 取整行步长，含下方的间距，与占位高度使用同一单位。
+    rowH: parseFloat(getComputedStyle(list).getPropertyValue('--wl-row-height')) || 35,
+    fixedRowHeight: true,
+    buffer: 8,
     keyOf: w => w.id,
     makePad: h => {
       const d = document.createElement('div');
@@ -150,8 +182,9 @@ function buildList(list) {
 function buildItem(w) {
   const def = registry.get(w.type);
   const info = widgetInfo(w);
-  const fromBase = viewingBaseIds.has(w.id);   // 这一行是公共底某一层上的
-  const baseName = baseOfWidget.get(w.id)?.name || '';
+  const base = baseOfWidget.get(w.id);
+  const fromBase = !!base;
+  const baseName = base?.name || '';
   // 配了操作权限的控件：清单里挂个小锁标记（一眼看出哪些要权限，不用一个个点开属性）
   const lvName = w.props?.permLevel ? project.permLevelName(w.props.permLevel) : '';
   const row = document.createElement('div');
@@ -167,8 +200,6 @@ function buildItem(w) {
     ${fromBase ? '<span class="wl-basetag" title="这一行属于公共底（画在本页下面那一层）">底</span>' : ''}
     ${lvName ? `<span class="wl-perm" title="运行态要「${esc(lvName)}」权限才能操作">🔒 ${esc(lvName)}</span>` : ''}
     <span class="wl-info">${esc(info)}</span>`;
-  // Alt+点击 → 只选这一个（组里的某个控件想单独改属性时；普通点击仍是"选中整组"）
-  row.addEventListener('click', e => locate(w.id, { raw: e.altKey, fromBase }));
   row.classList.toggle('active', selectedIds.has(w.id));
   return row;
 }
@@ -181,7 +212,7 @@ function buildItem(w) {
  */
 function widgetInfo(w) {
   if (w.bindings?.variable) {
-    const v = project.variables().find(x => x.name === w.bindings.variable);
+    const v = project.getVariable(w.bindings.variable);
     // 协议是 OPC UA 时一律不给地址（哪怕它碰巧不长）；其它情况让 shortAddr 判断长短/是否 NodeId
     const addr = backend.isOpcua() ? '' : shortAddr(v?.address);
     return `${w.bindings.variable}${addr ? ' @' + addr : ''}`;
@@ -206,15 +237,13 @@ function widgetInfo(w) {
  * 公共底那一层上的控件不在本页数据里：先切到底页再定位（编辑口径和画布上"双击跳过去"一致）。
  */
 function locate(widgetId, opts = {}) {
-  const fromBase = opts.fromBase;
-  const basePage = baseOfWidget.get(widgetId);
-  if (fromBase && basePage) {
-    project.setCurrentPage(basePage.id);
-  } else if (project.currentId !== viewingPageId) {
-    project.setCurrentPage(viewingPageId);
+  const pageId = baseOfWidget.get(widgetId)?.id || viewingPageId;
+  if (project.currentId === pageId) {
+    focusWidget(widgetId, opts);
+    return;
   }
-  // 等画布重绘后定位（raw = 只选这一个，不扩展到整组）
-  requestAnimationFrame(() => focusWidget(widgetId, { raw: opts.raw }));
+  project.setCurrentPage(pageId);
+  requestAnimationFrame(() => focusWidget(widgetId, opts));
 }
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }

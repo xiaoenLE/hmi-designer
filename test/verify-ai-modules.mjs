@@ -48,7 +48,7 @@ const EXPECTED_TOOLS = [
   'list_vars', 'add_vars', 'update_var', 'delete_vars',
   'list_scripts', 'add_script', 'update_script', 'delete_script', 'check_script',
   'list_alarms', 'add_alarm', 'update_alarm', 'delete_alarm',
-  'apply_layout_recipe', 'tidy_layout', 'inspect_layout',
+  'apply_layout_recipe', 'tidy_layout', 'inspect_layout', 'load_tools',
 ];
 
 const PORT = await freePort();
@@ -82,7 +82,7 @@ try {
   const ev = fn => page.evaluate(fn);
 
   // ── 1. 工具契约 + 提示词 ────────────────────────────────────────────────
-  section('1. 工具契约（27 个名字 / schema / 提示词）');
+  section('1. 工具契约（28 个名字 / schema / 提示词）');
   const surface = await ev(async () => {
     const T = await import('/js/editor/aiTools.js');
     const names = T.toolNames();
@@ -114,15 +114,17 @@ try {
         alarm: cat('加一个报警'),
         script: cat('写个脚本'),
         layout: cat('帮我排版好看点'),
-        full: T.pickTools().map(d => d.function.name),
+        base: cat(''),
+        screen: cat('做一张设备操作界面'),
+        pagePrompt: T.buildSystemPrompt(T.pickTools('新建一个页面')),
         autoChars: JSON.stringify(auto).length,
         fullChars: JSON.stringify(T.TOOL_DEFS).length,
       },
     };
   });
-  ok(Array.isArray(surface.names) && surface.names.length === 27, '工具数量 = 27', surface.names?.length);
-  ok(surface.uniq === 27, '工具名不重复');
-  ok(EXPECTED_TOOLS.every(n => surface.names.includes(n)), '27 个名字与契约一致', EXPECTED_TOOLS.filter(n => !surface.names.includes(n)));
+  ok(Array.isArray(surface.names) && surface.names.length === 28, '工具数量 = 28', surface.names?.length);
+  ok(surface.uniq === 28, '工具名不重复');
+  ok(EXPECTED_TOOLS.every(n => surface.names.includes(n)), '28 个名字与契约一致', EXPECTED_TOOLS.filter(n => !surface.names.includes(n)));
   ok(surface.defs.every(d => d.type === 'function' && d.name && d.desc.length > 8), '每个工具都有 type=function/name/description');
   ok(surface.defs.every(d => d.paramsType === 'object' && d.requiredArr && d.propsObj), 'parameters 都是 {type:object, properties, required}');
   ok(surface.defs.every(d => d.desc.startsWith('') && d.desc.length >= 8), '工具描述非空');
@@ -138,7 +140,9 @@ try {
   ok(surface.pick.widget.includes('add_widget') && !surface.pick.widget.includes('add_script'), '加按钮只开放控件工具组', surface.pick.widget);
   ok(surface.pick.alarm.includes('add_alarm') && surface.pick.alarm.includes('list_vars'), '报警任务可查相关变量', surface.pick.alarm);
   ok(surface.pick.script.includes('add_script') && surface.pick.layout.includes('apply_layout_recipe'), '脚本和排版按需开放工具');
-  ok(surface.pick.full.length === 27, '工程模式无法按对象缩小时仍可调用全部组态工具');
+  ok(surface.pick.base.join(',') === 'get_project,get_widget_catalog,list_pages,load_tools', '工程指令不明确时只发送基础工具', surface.pick.base);
+  ok(['add_page', 'add_widget', 'inspect_layout'].every(name => surface.pick.screen.includes(name)), '搭建整页主动同时加载页面、控件和布局工具', surface.pick.screen);
+  ok(!surface.pick.pagePrompt.includes('add_widget.items'), '提示词只推荐本轮已有的工具');
   ok(surface.pick.autoChars < surface.pick.fullChars * 0.75, '布局工具定义较全量至少省 25%', { auto: surface.pick.autoChars, full: surface.pick.fullChars });
 
   // ── 2. 控件目录 ────────────────────────────────────────────────────────
@@ -149,15 +153,20 @@ try {
     const all = T.runTool('get_widget_catalog', {});
     const btn = T.runTool('get_widget_catalog', { type: 'button' });
     const nan = T.runTool('get_widget_catalog', { type: '不存在的控件' });
+    const models = R.registry.list().map(def => {
+      const result = JSON.parse(T.compactToolMessage('get_widget_catalog', T.runTool('get_widget_catalog', { type: def.type })));
+      return { expected: def.type, actual: result.data?.type, ok: result.ok };
+    });
     return {
-      regCount: R.registry.list().length,
+      invalidCatalogs: models.filter(result => !result.ok || result.actual !== result.expected),
+      regCount: R.registry.list().filter(def => !def.hidden).length,
       all,
       btn,
       nan,
     };
   });
   ok(cat.all.ok && Array.isArray(cat.all.data?.widgets), 'get_widget_catalog() 返回 widgets 数组');
-  ok(cat.all.data.widgets.length === cat.regCount, '目录条数 = 注册表条数', { dir: cat.all.data.widgets.length, reg: cat.regCount });
+  ok(cat.all.data.widgets.length === cat.regCount, '目录列出工具箱可用类型', { dir: cat.all.data.widgets.length, reg: cat.regCount });
   ok(cat.all.data.widgets.length >= 30, '控件总数 ≥30（控件库只增不减，写死具体数字每次加控件都要改测试）', cat.all.data.widgets.length);
   ok(cat.all.data.widgets.every(w => w.type && w.title && typeof w.w === 'number'), '简表每项有 type/title/默认尺寸');
   ok(cat.btn.ok && cat.btn.data?.type === 'button' && cat.btn.data?.title === '按钮', '按 type 查返回完整属性', cat.btn.data?.type);
@@ -165,6 +174,7 @@ try {
   ok(Array.isArray(cat.btn.data?.actions) && cat.btn.data.actions.length >= 9, 'button 支持 ≥9 种动作（同上，别写死）', cat.btn.data?.actions?.length);
   ok(cat.btn.data.props.every(p => !p.key || p.key !== 'render'), '目录不带 render 函数');
   ok(!cat.nan.ok && /没有/.test(cat.nan.error || ''), '查不存在的控件 → ok:false');
+  ok(cat.invalidCatalogs.length === 0, '所有已注册控件的目录都能生成可用的模型结果', cat.invalidCatalogs);
 
   // ── 3. 页面工具 ────────────────────────────────────────────────────────
   section('3. 页面工具');
@@ -304,15 +314,16 @@ try {
   ok(wg.w2.offText === '停止', 'update_widget 改了属性', wg.w2);
   ok(wg.sel.ok && wg.selected.includes(wg.wid), 'select_widgets 让画布选中', wg.selected);
   ok(wg.byName.ok && wg.byName.data?.widget?.id === wg.wid, 'get_project 的 widgetId 支持填控件名称', { name: wg.wName, got: wg.byName.data?.widget?.id });
-  ok(!wg.byBad.ok && /没有控件/.test(wg.byBad.error || '') && /「.+」= /.test(wg.byBad.hint || ''), '查不到控件时错误带「名称 => id」清单', { err: wg.byBad.error, hint: wg.byBad.hint });
+  ok(!wg.byBad.ok && /控件/.test(wg.byBad.error || '') && wg.byBad.widgets.some(w => w.id === wg.wid), '查不到控件时错误带「名称 => id」清单', { err: wg.byBad.error, hint: wg.byBad.hint });
   // 关键回归：失败结果进历史前会被 compactToolMessage 压缩，但"真实清单/hint"必须留着，否则模型只能继续瞎猜
   const compact = await ev(async () => {
     const T = await import('/js/editor/aiTools.js');
     const bad = T.runTool('get_project', { page: '工具页', widgetId: '猜的控件id' });
     const msg = T.compactToolMessage('get_project', bad);
-    return { len: msg.length, hasHint: /「.+」= /.test(msg), parsed: JSON.parse(msg) };
+    const parsed = JSON.parse(msg);
+    return { len: msg.length, hasHint: /get_project/.test(parsed.hint), parsed };
   });
-  ok(compact.hasHint, '失败结果瘦身后仍保留「名称 = id」清单（不然模型只能瞎猜）', { len: compact.len, parsed: compact.parsed });
+  ok(compact.hasHint, '失败结果瘦身后仍保留查询指引和结构化候选', { len: compact.len, parsed: compact.parsed });
   // get_project 查页面时必须带上控件 id（以前超 1200 字被整包砍掉，模型看不到 id 只能猜 "rect_标题条"）
   const packPage = await ev(async () => {
     const T = await import('/js/editor/aiTools.js');
@@ -601,6 +612,22 @@ try {
   await page.waitForFunction(() => window.app.varStore.get('aiNavMode') === 0);
   await page.locator('#rtPage .wd[data-id="' + nav.marker + '"]').waitFor();
   ok(await page.evaluate(() => window.app.varStore.get('aiNavMode') === 0), '实际运行点击后写 0 并跳转');
+
+  section('10. 新增波形的抓取变量与采样通道');
+  const wave = await ev(async () => {
+    const T = await import('/js/editor/aiTools.js');
+    const { project } = window.app;
+    window.app.exitRun();
+    const created = T.runTool('add_vars', { vars: [
+      { name: 'AI计数32位', type: 'dint', value: 20000 },
+      { name: '非法类型不应该创建', type: 'float' },
+    ] });
+    const result = T.runTool('add_widget', { type: 'trend', channels: ['AI计数32位'] });
+    const id = result.data?.widgets[0]?.id;
+    return { created, bindings: project.getWidget(id)?.bindings, values: project.variables().filter(v => v.name === 'AI计数32位' || v.name === '非法类型不应该创建') };
+  });
+  ok(wave.created.ok && wave.values.length === 1 && wave.values[0].type === 'dint', '支持变量表的 DINT，未知类型给出错误而非自动建 BOOL', wave);
+  ok(wave.bindings?.variables[0] === 'AI计数32位' && !wave.bindings.startVar, '新增波形只绑定采样通道，避免误绑启动变量', wave.bindings);
 
   // ── 10. 收尾 ───────────────────────────────────────────────────────────
   section('10. 收尾检查');

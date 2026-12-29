@@ -320,6 +320,11 @@ const SPLIT_TEXT = {
   options: (v) => String(v).split('\n').map(l => { const i = l.indexOf('='); return i < 0 ? l : l.slice(0, i); }),
 };
 
+/** 按控件属性声明拆出可显示的文本，保留整个单句和各选项的文字。 */
+export function splitTextProperty(value, kind) {
+  return (SPLIT_TEXT[kind] || SPLIT_TEXT.text)(value);
+}
+
 /**
  * 把工程里所有"给人看的文字"收集成 [{ kind, where, field, source, size, widgetId, sizeKey }]。
  * kind = 分类（页面 / 弹窗 / 公共底 / 控件 / 报警 / 下拉选项…）；where = 位置（页名 + 控件名）；
@@ -335,7 +340,7 @@ export function collectEntries() {
   const add = (kind, where, field, value, split, size, widgetId, sizeKey) => {
     const raw = value === undefined || value === null ? '' : String(value);
     if (!raw.trim()) return;
-    (SPLIT_TEXT[split] || SPLIT_TEXT.text)(raw).forEach(part => {
+    splitTextProperty(raw, split).forEach(part => {
       const src = String(part ?? '').trim();
       if (!src) return;
       const k = src;

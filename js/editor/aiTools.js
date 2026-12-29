@@ -19,6 +19,7 @@
  */
 
 import { project } from '../core/project.js';
+import { VAR_TYPES } from '../core/csv.js';
 import { bus } from '../core/eventBus.js';
 import { registry, ACTION_DEFS } from '../widgets/registry.js';
 import { history } from '../core/history.js';
@@ -32,7 +33,6 @@ import { messageWithAttachments } from './aiAttachments.js';
  * ════════════════════════════════════════════════════════════════ */
 
 const PAGE_TYPES = { page: '页面', popup: '弹窗', base: '公共底' };
-const VAR_TYPES = ['bool', 'int', 'real', 'string'];
 const ALARM_LEVELS = ['info', 'warn', 'alarm', 'urgent'];
 const ALARM_LEVEL_CN = { info: '提示', warn: '警告', alarm: '报警', urgent: '紧急' };
 const SCRIPT_TRIGS = ['init', 'interval', 'cycle', 'change', 'cond'];
@@ -90,26 +90,32 @@ function batchCommit(label, fn) {
   }
 }
 
-/** 页面引用：id / 名称 / 'current' / 空 → 页面对象；找不到返回 null */
+const refText = value => String(value ?? '').trim().replace(/^「(.*)」$/, '$1').trim();
+const refKey = value => refText(value).normalize('NFKC').replace(/\s+/g, '').toLowerCase();
+const isProbe = ref => /^__probe(?:_\d+)?__$/i.test(refText(ref));
+
+/** 精确 ID 优先。名称不唯一时由调用方带回候选，交给模型选真实 ID。 */
+function findByRef(rows, ref) {
+  const key = refText(ref);
+  if (!key) return null;
+  const byId = rows.find(item => item.id === key);
+  if (byId) return byId;
+  const exact = rows.filter(item => item.name === key);
+  if (exact.length) return exact.length === 1 ? exact[0] : null;
+  const normalized = refKey(key);
+  const hits = rows.filter(item => refKey(item.name) === normalized);
+  return hits.length === 1 ? hits[0] : null;
+}
+
 function findPage(ref) {
-  if (ref === undefined || ref === null || ref === '' || ref === 'current') return project.currentPage() || null;
-  const s = String(ref);
-  return allPages().find(p => p.id === s) || allPages().find(p => p.name === s) || null;
+  const key = refText(ref);
+  if (!key || key === 'current') return project.currentPage() || null;
+  const pages = allPages();
+  return findByRef(pages, key) || pages.find(p => key === p.name + '(' + p.id + ')') || null;
 }
 
 function findWidgetOn(page, ref) {
-  const key = String(ref == null ? '' : ref).trim();
-  if (!key) return null;
-  const list = page?.widgets || [];
-  const idHit = list.find(x => x.id === key);
-  if (idHit) return idHit;
-  // 也接受控件「名称」—— 模型经常把名称当 id 用，别让它为此白跑一轮
-  const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, '').toLowerCase();
-  const nk = norm(key);
-  const nameHit = list.find(x => norm(x.name) === nk) || list.find(x => norm(x.type) === nk);
-  if (nameHit) return nameHit;
-  // 允许只给控件 id（跨页找）
-  return project.findWidget(key) || null;
+  return findByRef(page?.widgets || [], ref);
 }
 
 function pageOfWidget(widget) {
@@ -119,9 +125,27 @@ function pageOfWidget(widget) {
 
 function requirePage(ref, toolName) {
   const p = findPage(ref);
-  if (!p) return { err: badRes(`找不到页面「${ref ?? ''}」（${toolName}）`, { pages: allPages().map(x => x.name) }) };
+  if (!p) {
+    const pages = allPages();
+    const matching = pages.filter(page => refKey(page.name) === refKey(ref));
+    return { err: badRes(matching.length > 1 ? `页面「${ref}」同名，请用页面 ID`
+      : ref ? `找不到页面「${ref}」（${toolName}）` : '当前没有打开页面', {
+      pages: (matching.length ? matching : pages.slice(0, 20)).map(({ id, name, type }) => ({ id, name, type })),
+      hint: '调用 list_pages 查真实页面名和 ID。使用返回的 ID，或唯一的页面名。',
+    }) };
+  }
   return { page: p };
 }
+
+/** 读取大型清单时支持按真实名称、ID 或配置关键字查找，并可按偏移翻页。 */
+function listWindow(rows, a, keys) {
+  const query = refKey(a.query);
+  const matching = query ? rows.filter(row => keys.some(key => refKey(row[key]).includes(query))) : rows;
+  const offset = Math.min(matching.length, Math.max(0, Math.trunc(Number(a.offset)) || 0));
+  const limit = Math.max(1, Math.min(SLIM_ARR, Math.trunc(Number(a.limit)) || SLIM_ARR));
+  return { rows: matching.slice(offset, offset + limit), total: matching.length, offset };
+}
+
 
 /** 破坏性操作的闸门（面板上那个复选框） */
 let allowDestructive = false;
@@ -341,8 +365,8 @@ function t_apply_layout_recipe(a = {}) {
   const name = String(a.recipe || '').trim();
   const rec = LAYOUT_RECIPES[name];
   if (!rec) return badRes(`没有配方「${name}」，可选：${Object.keys(LAYOUT_RECIPES).join(' / ')}`);
-  const page = findPage(a.page);
-  if (!page) return badRes(a.page ? `找不到页面「${a.page}」` : '当前没有打开任何页面');
+  const { page, err } = requirePage(a.page, 'apply_layout_recipe');
+  if (err) return err;
   const specs = rec.build({
     title: a.title, subtitle: a.subtitle, tag: a.tag,
     kpis: a.kpis, values: a.values, units: a.units,
@@ -369,8 +393,8 @@ function t_apply_layout_recipe(a = {}) {
 
 /** 排版整理：8px 栅格对齐 + 收进画布 + 同行对齐 + 消除重叠（一步撤销） */
 function t_tidy_layout(a = {}) {
-  const page = findPage(a.page);
-  if (!page) return badRes(a.page ? `找不到页面「${a.page}」` : '当前没有打开任何页面');
+  const { page, err } = requirePage(a.page, 'tidy_layout');
+  if (err) return err;
   const canvas = project.data?.meta?.canvas || { w: 1024, h: 600 };
   const W = Number(canvas.w) || 1024;
   const H = Number(canvas.h) || 600;
@@ -493,8 +517,8 @@ function inspectPage(page) {
 }
 
 function t_inspect_layout(a = {}) {
-  const page = findPage(a.page);
-  if (!page) return badRes(a.page ? `找不到页面「${a.page}」` : '当前没有打开任何页面');
+  const { page, err } = requirePage(a.page, 'inspect_layout');
+  if (err) return err;
   const r = inspectPage(page);
   const errs = r.issues.filter(i => i.level === 'error');
   const warns = r.issues.filter(i => i.level === 'warn');
@@ -535,11 +559,22 @@ function t_get_project(a = {}) {
     canUndo: history.canUndo(),
   };
   if (!a.page && !a.widgetId) {
-    return okRes(`工程「${brief.name || '(未命名)'}」：${brief.pages.length} 页 / ${brief.variables.length} 变量 / ${brief.alarms} 报警 / ${brief.scripts.length} 脚本`, { project: brief });
+    return okRes(`工程「${brief.name || '(未命名)'}」：${brief.pages.length} 页 / ${brief.variables.length} 变量 / ${brief.alarms} 报警 / ${brief.scripts.length} 脚本`, {
+      project: { ...brief, pages: brief.pages.slice(0, SLIM_ARR), pageCount: brief.pages.length,
+        varCount: brief.variables.length, scriptCount: brief.scripts.length },
+    });
   }
   const r = requirePage(a.page, 'get_project');
   if (r.err) return r.err;
-  const p = r.page;
+  const basePages = project.basesOf(r.page);
+  let p = r.page;
+  const ownOrInherited = [...(p.widgets || []), ...basePages.flatMap(base => base.widgets || [])];
+  const probe = isProbe(a.widgetId) && !findByRef(ownOrInherited, a.widgetId);
+  const widget = a.widgetId && !probe
+    ? findByRef(ownOrInherited, a.widgetId) || (!a.page ? project.findWidget(refText(a.widgetId)) : null)
+    : null;
+  const owner = pageOfWidget(widget);
+  if (!a.page && owner && !ownOrInherited.includes(widget)) p = owner;
   const pageInfo = {
     id: p.id, name: p.name, type: p.type, title: p.title || '',
     popupW: p.popupW, popupH: p.popupH, showClose: p.showClose !== false,
@@ -553,28 +588,30 @@ function t_get_project(a = {}) {
     pageCount: brief.pages.length, varCount: brief.variables.length,
     alarmCount: brief.alarms, scriptCount: brief.scripts.length,
   };
-  if (a.widgetId) {
-    const w = findWidgetOn(p, String(a.widgetId));
+  if (a.widgetId && !probe) {
+    const w = widget;
     if (!w) {
-      // 关键：把真实清单（名称 = id）回给模型，否则它只能拿新字符串再猜一轮（一轮就是几千 token）
-      const all = p.widgets || [];
-      const shown = all.slice(0, 24);
-      const rows = shown.map(x => `「${x.name || x.type}」= ${x.id}`);
-      const more = all.length > shown.length ? `（这页共 ${all.length} 个控件，先列前 ${shown.length} 个）` : '';
-      return badRes(`页面「${p.name}」里没有控件「${a.widgetId}」${more}`, {
-        pageId: p.id, pageName: p.name, count: all.length,
-        widgets: shown.map(x => ({ id: x.id, type: x.type, name: x.name || '' })),
-        hint: rows.join('；') + '｜上面每行是「控件名称 = 控件id」；widgetId 填 id 或名称都行（名称已兼容）',
+      return badRes(`页面「${p.name}」找不到唯一的控件「${a.widgetId}」`, {
+        pageId: p.id, pageName: p.name, count: ownOrInherited.length,
+        widgets: ownOrInherited.slice(0, 16).map(x => ({ id: x.id, type: x.type, name: x.name || '', pageId: pageOfWidget(x)?.id })),
+        hint: '用 get_project({page,detail:"brief",query:"控件名称"}) 查实际控件；使用返回的 ID。公共底控件在其所属页修改。',
       });
     }
-    return okRes(`控件「${w.name || w.type}」（${w.id}）`, { project: lightBrief, page: pageInfo, widget: w });
+    return okRes(`控件「${w.name || w.type}」（${w.id}）`,
+      { project: lightBrief, page: pageInfo, widget: w, ownerPageId: owner?.id || p.id });
   }
   // 整页一次读全：默认带每个控件的属性值（省掉"一个控件一轮"的来回）；太长才在尾部降级成键名
   const budget = 12000;
   let used = 0;
   let degraded = 0;
-  pageInfo.widgets = (p.widgets || []).map(w => {
+  const sources = [...(p.widgets || []).map(w => ({ widget: w, ownerPageId: p.id })),
+    ...basePages.flatMap(base => (base.widgets || []).map(widget => ({ widget, ownerPageId: base.id })))];
+  const { rows, total, offset } = listWindow(sources.map(row => ({
+    ...row, name: row.widget.name, type: row.widget.type, id: row.widget.id,
+  })), a, ['id', 'name', 'type']);
+  pageInfo.widgets = rows.map(({ widget: w, ownerPageId }) => {
     const o = { id: w.id, type: w.type, name: w.name || '', x: w.x, y: w.y, w: w.w, h: w.h, z: w.z };
+    if (ownerPageId !== p.id) o.ownerPageId = ownerPageId;
     if (w.locked) o.locked = true;
     const pk = Object.keys(w.props || {});
     const bd = {};
@@ -590,7 +627,7 @@ function t_get_project(a = {}) {
     const propsObj = {};
     pk.forEach(k => { propsObj[k] = slimData(w.props[k]); });
     const full = JSON.stringify({ ...o, props: propsObj }).length;
-    if (String(a.detail || '').toLowerCase() === 'brief' || (used >= budget && used + full > budget)) {
+    if (probe || String(a.detail || '').toLowerCase() === 'brief' || used + full > budget) {
       if (pk.length) o.props = pk;
       if (!o.bindings && Object.keys(bd).length) o.bindings = slimData(bd);
       degraded++;
@@ -600,9 +637,11 @@ function t_get_project(a = {}) {
     }
     return o;
   });
-  pageInfo.widgetCount = pageInfo.widgets.length;
-  const note = degraded ? `（整页太大，尾部 ${degraded} 个控件只给属性键名，要看值用 widgetId 查）` : '';
-  return okRes(`页面「${p.name}」：${pageInfo.widgets.length} 个控件整页读全（含属性值）${note}；改之前不必再逐个控件查`, { project: lightBrief, page: pageInfo });
+  pageInfo.widgetCount = total;
+  pageInfo.offset = offset;
+  const note = probe ? '请从清单选真实控件 ID；查类型和参数用 get_widget_catalog。'
+    : degraded ? '部分属性已精简，需要完整值时按控件 ID 查询。' : '';
+  return okRes(`页面「${p.name}」：${total} 个控件（含公共底）`, { project: lightBrief, page: pageInfo, note });
 }
 
 function t_get_widget_catalog(a = {}) {
@@ -612,44 +651,49 @@ function t_get_widget_catalog(a = {}) {
     if (!def) return badRes(`没有「${want}」这种控件`, { types: registry.list().map(d => d.type) });
     return okRes(`${def.title}（${def.type}）的完整属性`, catalogEntry(def));
   }
-  const list = registry.list().map(def => {
+  const list = registry.list().filter(def => !def.hidden).map(def => {
     const d = def.defaults || {};
     return { type: def.type, title: def.title, w: Number(d.w) || 0, h: Number(d.h) || 0, hidden: !!def.hidden };
   });
   return okRes(`共 ${list.length} 种控件（要完整属性，再按 type 查一次）`, { widgets: list });
 }
 
-function t_list_pages() {
+function listResult(rows, args, key) {
+  const result = listWindow(rows, args, ['id', 'name', 'type', 'address', 'variable', 'text']);
+  return { [key]: result.rows, total: result.total, offset: result.offset };
+}
+
+function t_list_pages(a = {}) {
   return okRes(`${allPages().length} 个页面`, {
-    pages: allPages().map(p => ({
+    ...listResult(allPages().map(p => ({
       id: p.id, name: p.name, type: p.type, typeCn: PAGE_TYPES[p.type] || p.type,
       widgets: (p.widgets || []).length, title: p.title || '', baseIds: p.baseIds || [],
-    })),
+    })), a, "pages"),
   });
 }
 
-function t_list_vars() {
+function t_list_vars(a = {}) {
   return okRes(`${allVars().length} 个变量`, {
-    variables: allVars().map(v => ({ name: v.name, type: v.type, address: v.address || '', value: v.value, len: v.len || 0, retain: !!v.retain })),
+    ...listResult(allVars().map(v => ({ name: v.name, type: v.type, address: v.address || '', value: v.value, len: v.len || 0, retain: !!v.retain })), a, "variables"),
   });
 }
 
-function t_list_scripts() {
+function t_list_scripts(a = {}) {
   return okRes(`${allScripts().length} 个脚本`, {
-    scripts: allScripts().map(s => ({
+    ...listResult(allScripts().map(s => ({
       id: s.id, name: s.name, trig: s.trig, trigCn: SCRIPT_TRIG_CN[s.trig] || s.trig,
       ms: s.ms, variable: s.variable || '', op: s.op || '', value: s.value, enabled: s.enabled !== false,
       code: String(s.code || '').slice(0, 1200),
-    })),
+    })), a, "scripts"),
   });
 }
 
-function t_list_alarms() {
+function t_list_alarms(a = {}) {
   return okRes(`${allAlarms().length} 条报警`, {
-    alarms: allAlarms().map(a => ({
+    ...listResult(allAlarms().map(a => ({
       id: a.id, name: a.name || '', text: a.text || '', variable: a.variable || '', op: a.op || '>=', value: a.value,
       level: a.level || 'alarm', levelCn: ALARM_LEVEL_CN[a.level] || a.level, delaySec: a.delaySec || 0, enabled: a.enabled !== false,
-    })),
+    })), a, "alarms"),
   });
 }
 
@@ -791,7 +835,7 @@ function resolveVarRef(ref, warnings) {
   }
   if (!raw.type) return { err: `变量「${name}」不在变量表里。先在同一个回合里 add_vars 建它，或者把 variable 写成 {"name":"${name}","type":"real"} 让我顺手建。`, variables: varNames() };
   const type = String(raw.type).toLowerCase();
-  if (!VAR_TYPES.includes(type)) return { err: `变量「${name}」类型「${raw.type}」不认识（可用 bool/int/real/string）` };
+  if (!VAR_TYPES.includes(type)) return { err: `变量「${name}」类型「${raw.type}」不认识（可用 ${VAR_TYPES.join('/')}）` };
   const created = project.addVariable();
   if (!created) return { err: `创建变量「${name}」失败` };
   project.updateVariable(created.name, { name, type });
@@ -856,7 +900,6 @@ function t_add_widget(a = {}) {
     if (varName) project.updateWidgetField(widget.id, 'bindings.variable', varName);
     if (channels) {
       project.updateWidgetField(widget.id, 'bindings.variables', channels);
-      if (!varName && channels[0]) project.updateWidgetField(widget.id, 'bindings.startVar', channels[0]);
     }
     if (actionResult.actions) project.updateWidgetActions(widget.id, actionResult.actions);
     if (spec.locked !== undefined) project.updateWidgets([widget.id], { locked: !!spec.locked });
@@ -902,8 +945,8 @@ function resolveWidgetRefs(page, refs) {
   const missing = [];
   (refs || []).forEach(ref => {
     const w = findWidgetOn(page, ref);
-    if (w && (page.widgets || []).includes(w)) list.push(w);
-    else missing.push(String(ref));
+    if (!w) missing.push(String(ref));
+    else if (!list.includes(w)) list.push(w);
   });
   return { list, missing };
 }
@@ -918,7 +961,8 @@ function resolveTargets(page, a) {
   if (a.name) {
     const nm = String(a.name);
     const hit = own.filter(w => String(w.name || '') === nm);
-    if (hit.length) return { list: hit, missing: [] };
+    if (hit.length > 1) return { list: [], missing: [nm] };
+    if (hit.length === 1) return { list: hit, missing: [] };
     const loose = resolveWidgetRefs(page, [nm]);       // 名称带空格/大小写不同也认
     return { list: loose.list, missing: loose.missing };
   }
@@ -938,7 +982,10 @@ function t_update_widget(a = {}) {
   const { list, missing } = resolveTargets(page, a);
   const warnings = [];
   if (missing.length) warnings.push(`这些控件 id 不在「${page.name}」上：${missing.join('、')}`);
-  if (!list.length) return badRes('没找到要改的控件：给 ids / name / type，或者先在画布上选中它', { pageId: page.id, widgets: (page.widgets || []).map(w => ({ id: w.id, type: w.type, name: w.name })) });
+  if (!list.length) return badRes(`页面「${page.name}」找不到唯一的修改目标`, {
+    pageId: page.id, widgets: (page.widgets || []).slice(0, 16).map(w => ({ id: w.id, type: w.type, name: w.name })),
+    hint: '用 get_project 查真实控件和所属页，使用 ids 定位；也可以先在画布选中目标。',
+  });
 
   if (a.variable !== undefined && a.variable !== null && String(a.variable) !== '' && !varNames().includes(String(a.variable))) {
     return badRes(`变量「${a.variable}」不在变量表里`, { variables: varNames() });
@@ -1006,11 +1053,7 @@ function t_select_widgets(a = {}) {
     let w = project.findWidget(ref);
     if (!w) {
       // 也支持填名称：跨所有页面按名称/类型找
-      const hit = allPages().flatMap(p => (p.widgets || []).filter(x => {
-        const norm = (s) => String(s == null ? '' : s).replace(/\s+/g, '').toLowerCase();
-        return norm(x.name) === norm(ref) || norm(x.type) === norm(ref);
-      }));
-      w = hit[0] || null;
+      w = findWidgetOn(project.currentPage(), ref) || findByRef(allPages().flatMap(p => p.widgets || []), ref);
     }
     if (w) found.push(w.id); else missing.push(ref);
   });
@@ -1018,9 +1061,13 @@ function t_select_widgets(a = {}) {
   const first = project.findWidget(found[0]);
   const pg = pageOfWidget(first);
   if (pg && pg.id !== project.currentPage()?.id) project.setCurrentPage(pg.id);
-  select(found);
-  return okRes(`已在画布上选中 ${found.length} 个控件`, { ids: found, pageId: pg?.id || '' },
-    { warnings: missing.length ? [`这些没找到、已跳过：${missing.join('、')}`] : undefined });
+  const ids = [...new Set(found)].filter(id => pg?.widgets.some(w => w.id === id));
+  select(ids);
+  const warnings = [];
+  if (missing.length) warnings.push(`未找到唯一控件：${missing.join('、')}`);
+  if (found.some(id => !ids.includes(id))) warnings.push('画布只能选中同一页面上的控件；其他页面的控件已跳过。');
+  return okRes(`已在画布上选中 ${ids.length} 个控件`, { ids, pageId: pg?.id || '' },
+    { warnings: warnings.length ? warnings : undefined });
 }
 
 /* ── 2.4 变量 ─────────────────────────────────────────────────── */
@@ -1036,7 +1083,8 @@ function t_add_vars(a = {}) {
     if (!name) { warnings.push('有一条变量没给名字，跳过'); continue; }
     if (!/^[A-Za-z_\u4e00-\u9fa5][\w\u4e00-\u9fa5.%\[\]-]*$/.test(name)) { warnings.push(`变量名「${name}」含非法字符，跳过`); continue; }
     if (varNames().includes(name)) { warnings.push(`变量「${name}」已存在，跳过`); continue; }
-    const type = VAR_TYPES.includes(raw.type) ? raw.type : 'bool';
+    const type = String(raw.type || 'bool').trim().toLowerCase();
+    if (!VAR_TYPES.includes(type)) { warnings.push(`变量「${name}」的类型「${type}」不支持，已跳过`); continue; }
     const v = project.addVariable();                                  // 内部 commit
     const patch = { name, type };
     if (raw.address !== undefined) patch.address = String(raw.address || '');
@@ -1272,50 +1320,56 @@ function tool(name, description, properties, required) {
   };
 }
 
+const LIST_ARGS = { query: S, offset: N, limit: N };
+const VAR_TYPE = { type: 'string', enum: VAR_TYPES };
+const VAR_VALUE = { anyOf: [N, B, S, ANY] };
+const WIDGET_FIELDS = { type: S, name: S, x: N, y: N, w: N, h: N,
+  props: O, variable: { anyOf: [S, O] }, channels: ANY, actions: ACTIONS, locked: B };
+
 export const TOOL_DEFS = [
-  tool('get_project', '读工程清单、指定页控件或指定控件。detail 控制是否带属性值。',
-    { page: S, widgetId: S, detail: str('full|brief，默认 full') }),
+  tool('get_project', '不填参数列真实页面名和 ID；传 page 读该页（含公共底），传 widgetId 查已存在的控件。query 可筛控件。',
+    { page: S, widgetId: S, detail: str('full|brief，默认 full'), ...LIST_ARGS }),
   tool('get_widget_catalog', '列控件类型，传 type 查尺寸、属性和动作。',
     { type: S }),
-  tool('list_pages', '列页面（类型/控件数）。', {}),
+  tool('list_pages', '列页面（类型/控件数）。', LIST_ARGS),
   tool('add_page', '新建页面。type: page=普通页 popup=弹窗 base=公共底。',
     { name: S, type: str('page|popup|base，默认 page'), title: S, popupW: N, popupH: N, showClose: B, baseIds: STR }),
   tool('update_page', '改页面：name/title/type/弹窗尺寸/公共底。',
     { page: S, name: S, title: S, type: str('page|popup|base'), popupW: N, popupH: N, showClose: B, baseIds: STR }, ['page']),
   tool('delete_page', '删页面（破坏性，需勾「允许破坏性操作」）。', { page: S }, ['page']),
-  tool('set_current_page', '切换当前页（后续 add_widget 默认建在这页）。', { page: S }, ['page']),
+  tool('set_current_page', '切换当前页（省略 page 的操作默认用当前页）。', { page: S }, ['page']),
   tool('add_widget', '画控件。整页一次画完用 items（一个调用画任意多个/任意类型，只占 1 步撤销）；单画一个用 type+坐标。props 键须来自 get_widget_catalog。variable 可以是变量名，也可以写 {"name":"x","type":"real"} 顺手建变量。',
     {
-      page: S, type: S, name: S, x: N, y: N, w: N, h: N,
-      props: O, variable: { anyOf: [S, O] }, channels: ANY, actions: ACTIONS, items: ANY,
-      count: N, layout: str('row|col|grid'), gap: N, cols: N, locked: B,
+      page: S, ...WIDGET_FIELDS,
+      items: { type: 'array', items: { type: 'object', properties: WIDGET_FIELDS, required: ['type'] } },
+      count: N, layout: str('row|col|grid'), gap: N, cols: N,
     }),
-  tool('update_widget', '改控件：几何/名称/props/绑定/动作。定位优先级 ids > name > type > 当前选中。',
+  tool('update_widget', '改控件。定位用真实 ids，或以 name/type 查同页控件。改公共底时 page 填控件的 ownerPageId。',
     { page: S, ids: STR, name: S, type: S, x: N, y: N, w: N, h: N, props: O, variable: S, channels: STR, actions: ACTIONS, locked: B }),
   tool('delete_widgets', '删控件（破坏性，需勾允许破坏性操作）。', { page: S, ids: STR }, ['ids']),
   tool('select_widgets', '在画布上选中控件（方便用户微调）。', { ids: STR }, ['ids']),
-  tool('list_vars', '列变量表：名字/类型/地址/当前值/保持。', {}),
+  tool('list_vars', '列变量表：名字/类型/地址/当前值/保持。', LIST_ARGS),
   tool('add_vars', '批量建变量。PLC 变量带 address，内部变量留空。',
     {
       vars: {
         type: 'array', items: {
           type: 'object', properties: {
-            name: S, type: str('bool|int|real|string，默认 bool'), address: str('PLC 地址，如 40001/D100'), value: N, len: N, retain: B,
+            name: S, type: VAR_TYPE, address: str('PLC 地址，如 40001/D100'), value: VAR_VALUE, len: N, retain: B,
           }, required: ['name'],
         },
       },
     }, ['vars']),
   tool('update_var', '改变量：改名（全工程引用一起改）/类型/地址/初值。',
-    { name: S, newName: S, type: str('bool|int|real|string'), address: S, value: N, len: N }, ['name']),
+    { name: S, newName: S, type: VAR_TYPE, address: S, value: VAR_VALUE, len: N }, ['name']),
   tool('delete_vars', '删变量（破坏性；相关绑定/动作/报警会清掉）。', { names: STR }, ['names']),
-  tool('list_scripts', '列脚本：触发/间隔/变量/代码前 1200 字。', {}),
+  tool('list_scripts', '列脚本：触发/间隔/变量/代码前 1200 字。', LIST_ARGS),
   tool('add_script', '新建脚本。trig: init=启动一次 interval=每 ms 毫秒 cycle=每 50ms change=变量变化 cond=条件成立。代码可用 hmi.get/set/log/page/popup/back/alarms/permLevel/now/sim/project、hmi.v.名、hmi.g。',
     { name: S, trig: str('init|interval|cycle|change|cond，默认 interval'), code: S, ms: N, variable: S, op: S, value: N, enabled: B }, ['code']),
   tool('update_script', '改脚本（改代码会先语法检查）。',
     { id: S, name: S, trig: str('init|interval|cycle|change|cond'), code: S, ms: N, variable: S, op: S, value: N, enabled: B }, ['id']),
   tool('delete_script', '删脚本（破坏性，需勾允许破坏性操作）。', { id: S }, ['id']),
   tool('check_script', '只检查脚本语法/常见坑（不保存）。', { code: S }, ['code']),
-  tool('list_alarms', '列报警：变量/条件/级别/延时/内容。', {}),
+  tool('list_alarms', '列报警：变量/条件/级别/延时/内容。', LIST_ARGS),
   tool('add_alarm', '新建报警：变量满足条件时触发；text 里 {变量名} 会替换成实际值。',
     { name: S, variable: S, op: str('==|!=|>|>=|<|<=，默认 >='), value: N, level: str('info|warn|alarm|urgent，默认 alarm'), delaySec: N, text: S, enabled: B }),
   tool('update_alarm', '改报警：变量/条件/级别/延时/内容/启停。',
@@ -1325,6 +1379,9 @@ export const TOOL_DEFS = [
     { recipe: str('overview|dashboard|control'), page: S, title: S, subtitle: S, tag: S, kpis: STR, values: STR, units: STR }, ['recipe']),
   tool('tidy_layout', '排版整理（整页排版用）：对齐 8px、收进画布、同行对齐、重叠推开。一步撤销。', { page: S }),
   tool('inspect_layout', '排版自检（只读）：出界/重叠/栅格/字号/配色/密度。整页修改后检查。', { page: S }),
+  tool('load_tools', '为当前任务补充工具类别，下一轮使用返回的工具。操作仅加载定义。', {
+    groups: { type: 'array', items: { type: 'string', enum: ['page', 'widget', 'vars', 'scripts', 'alarms', 'layout'] } },
+  }, ['groups']),
 ];
 
 /* 工具名 → 执行器（顺序和 TOOL_DEFS 无关，按名字查） */
@@ -1356,6 +1413,7 @@ const TOOL_IMPL = {
   apply_layout_recipe: t_apply_layout_recipe,
   tidy_layout: t_tidy_layout,
   inspect_layout: t_inspect_layout,
+  load_tools: t_load_tools,
 };
 
 /** 同步执行一个工具（不抛异常：任何意外都变成 {ok:false,error}，让模型有机会自己纠正） */
@@ -1366,15 +1424,20 @@ export function runTool(name, args) {
   if (typeof a === 'string') {
     try { a = JSON.parse(a); } catch { return badRes(`参数不是合法 JSON：${String(args).slice(0, 200)}`); }
   }
-  if (!a || typeof a !== 'object') a = {};
+  if (a == null) a = {};
+  if (typeof a !== 'object' || Array.isArray(a)) return badRes('参数必须是 JSON 对象');
   try {
+    if (name !== 'get_project' && isProbe(a.page) && !findPage(a.page)) {
+      return badRes('需要实际的页面名或 ID。', { hint: '用 list_pages 查看页面。' });
+    }
     return impl(a);
   } catch (e) {
     return badRes(`工具 ${name} 执行出错：${e && e.message ? e.message : e}`);
   }
 }
 
-export function toolNames() { return TOOL_DEFS.map(t => t.function.name); }
+const TOOL_BY_NAME = new Map(TOOL_DEFS.map(def => [def.function.name, def]));
+export function toolNames() { return [...TOOL_BY_NAME.keys()]; }
 
 // 自动模式只在识别到工程任务时开放工具，显式选择优先。
 const TOOL_GROUPS = [
@@ -1391,6 +1454,17 @@ const TOOL_GROUPS = [
   { key: 'layout', hint: /排版|对齐|美观|好看|布局|版式|重叠|间距|栅格|总览|看板|操作页|整页|画(?:一|个|整).{0,4}(?:页|画面)|复刻|还原|(?:按|照着|根据).*(?:图|附件).*(?:画|做|搭)/i,
     names: ['apply_layout_recipe', 'tidy_layout', 'inspect_layout'] },
 ];
+const BASE_TOOLS = ['get_project', 'list_pages', 'get_widget_catalog', 'load_tools'];
+const PAGE_BUILD = /(?:设计|绘制|画|搭建|制作|做|生成)[^。！？]{0,18}(?:页|画面|操作界面|组态界面)|(?:页|画面)[^。！？]{0,16}(?:画出来|设计一下|做出来)/i;
+function t_load_tools(args) {
+  const groups = Array.isArray(args.groups) ? [...new Set(args.groups)] : [];
+  if (!groups.length || groups.some(key => !TOOL_GROUPS.some(group => group.key === key))) {
+    return badRes('工具类别无效。', { hint: '可选 page（页面）、widget（控件）、vars（变量）、scripts（脚本）、alarms（报警）、layout（排版）。' });
+  }
+  return okRes('已请求工具：' + groups.join('、'), {
+    groups, tools: TOOL_GROUPS.filter(group => groups.includes(group.key)).flatMap(group => group.names),
+  });
+}
 const PROJECT_HINT = /工程|项目|组态|画布/;
 const PROJECT_ACTION = /新建|创建|建一个|建个|添加|加点|加到|帮我做|移到|移动|换到|打开|新增|增加|建立|加上|加个|加一|放个|放一|放几|放上|画个|画一|画整|画出|画面上|复刻|还原|(?:按|照着|根据).*(?:截图|图片|附件).*(?:画|做|搭)|套用|删除|删掉|改一下|改成|改为|调整|修改|更改|改造|换个|换成|替换|检查|查看|看看|查询|查一下|列出|列一下|选中|切换|整理|排版|对齐|写个|写一|写.*脚本|做个|做一|做得|设计|绑定|\b(?:add|create|update|delete|list|inspect)\b/i;
 const ACTION_HINT = /跳转|置变量值|赋值|点击动作|导航按钮|gotoPage|setValue/i;
@@ -1403,6 +1477,7 @@ function topicsFor(text) {
   if (ACTION_HINT.test(text)) keys.add('widget');
   if (/跳转|导航|gotoPage/i.test(text)) keys.add('page');
   if (/置变量值|赋值|setValue/i.test(text)) keys.add('vars');
+  if (PAGE_BUILD.test(text)) keys.add('layout');
   if (keys.has('layout')) {
     keys.add('page');
     keys.add('widget');
@@ -1422,8 +1497,7 @@ export function assistantMode(text, preference = 'auto') {
 
 export function pickTools(text = '') {
   const topics = topicsFor(text);
-  if (!topics.size) return TOOL_DEFS;
-  const names = new Set(['get_project']);
+  const names = new Set(BASE_TOOLS);
   for (const { key, names: group } of TOOL_GROUPS) {
     if (topics.has(key)) group.forEach(name => names.add(name));
   }
@@ -1434,9 +1508,10 @@ export function pickTools(text = '') {
 const CHAT_PROMPT = '你是 HMI 组态设计器的助手。按用户的语言简明回答；如果用户要求读取或修改当前工程，提示使用「工程」模式。';
 const PROJECT_PROMPT = [
   '你是 HMI 组态助手。按用户要求读取或修改当前工程，结果用简短中文说明。',
-  '局部修改直接操作；需要真实 ID 或属性时，先集中查询，只用已确认的引用。不要重复读取。',
-  '工具按给出的次序执行。同一批先建页面或变量，再加控件、绑定或跳转。整页控件用 add_widget.items 批量创建。',
-  '整页设计尽量同批建页、批量加控件、整理并检查出界和重叠。删除被拒绝时说明如何启用删除。批量翻译使用面板的「翻译」。',
+  '用 list_pages 和 get_project 的清单确认真实名称与 ID。读控件类型或参数用 get_widget_catalog，禁止用虚构 ID、__probe__ 或临时写操作试探工具。',
+  '只调用这轮提供的工具。确实需要新类别时调用 load_tools，下一轮再用；无需反复确认工具是否存在。',
+  '同一批先建页面或变量，再按名称绑定。查不到目标时用返回的候选或 query/offset 查询；名称重复时使用 ID。公共底控件在其所属页修改。',
+  '整页完成后自查出界和重叠。删除被拒绝时按面板提示操作。批量翻译使用面板的「翻译」。',
   '布局沿用原有风格，8px 对齐、16px 边距；空白页可用 overview 总览、dashboard 看板、control 操作页。',
 ].join('\n');
 
@@ -1444,8 +1519,9 @@ export function buildSystemPrompt(tools = TOOL_DEFS) {
   const names = new Set(tools.map(def => def.function.name));
   const notes = [PROJECT_PROMPT];
   if (names.has('add_widget') || names.has('update_widget')) {
-    notes.push('控件类型：' + registry.list().map(def => `${def.type}=${def.title}`).join('、'));
+    notes.push('控件类型：' + registry.list().filter(def => !def.hidden).map(def => `${def.type}=${def.title}`).join('、'));
     notes.push('看控件属性前先查对应类型；数值显示用 number，editable:false。');
+    if (names.has('add_widget')) notes.push('整页用 add_widget.items 批量创建。');
   }
   if (names.has('add_script') || names.has('update_script')) {
     notes.push('脚本 API：hmi.get/set/has/vars/log/warn/page/popup/hidePopup/back/alarms/permLevel/can/lock/now/time/fmtTime/sim/project，hmi.v.变量名和 hmi.v.数组名[2] 可读写，hmi.g 存跨调用状态。使用 let/const，无 DOM、import 或 async。');
@@ -1475,33 +1551,29 @@ const TOOL_MSG_MAX = 1200;
 const TOOL_HISTORY_CHARS = 9000;
 const TOOL_HISTORY_BATCHES = 6;
 const ROUND_STOP = 3;
-const READ_TOOLS = new Set(['get_project', 'get_widget_catalog', 'list_pages', 'list_vars', 'list_scripts', 'list_alarms', 'check_script']);
+const READ_TOOLS = new Set(['get_project', 'get_widget_catalog', 'list_pages', 'list_vars', 'list_scripts', 'list_alarms', 'check_script', 'inspect_layout', 'load_tools']);
+const LIST_KEYS = { list_pages: 'pages', list_vars: 'variables', list_scripts: 'scripts', list_alarms: 'alarms' };
+const CREATE_TOOLS = new Set(['add_page', 'add_widget', 'apply_layout_recipe', 'add_script', 'add_alarm']);
 const STABLE_READ_TOOLS = new Set(['get_widget_catalog', 'check_script']);
 let activeTurn = null;
 
 /** 失败结果里最值得回给模型的"可执行纠正信息"字段（清单/候选人/建议） */
 const FAIL_KEEP = ['hint', 'widgets', 'ids', 'pages', 'variables', 'types', 'recipes', 'props', 'actions', 'name', 'pageId', 'pageName'];
 
-/** 从失败结果里抠出一句"真实可用的信息"（控件清单 名称=id、变量候选、页面候选…），喂给模型和用户 */
-function failedFixText(r, max = 600) {
-  if (!r || r.ok !== false) return '';
-  const parts = [];
-  if (typeof r.hint === 'string' && r.hint.trim()) parts.push(r.hint.trim());
-  if (!parts.length) {
-    if (Array.isArray(r.widgets) && r.widgets.length) {
-      parts.push('控件：' + r.widgets.slice(0, 20).map(w => `「${w.name || w.type || w.id}」= ${w.id}`).join('；'));
-    }
-    if (Array.isArray(r.variables) && r.variables.length) {
-      parts.push('变量：' + r.variables.slice(0, 30).map(v => (typeof v === 'string' ? v : v.name)).filter(Boolean).join('、'));
-    }
-    if (Array.isArray(r.pages) && r.pages.length) {
-      parts.push('页面：' + r.pages.slice(0, 30).map(p => (typeof p === 'string' ? p : p.name)).filter(Boolean).join('、'));
-    }
-    if (Array.isArray(r.types) && r.types.length) parts.push('可用类型：' + r.types.slice(0, 40).join('、'));
-    if (Array.isArray(r.ids) && r.ids.length) parts.push('可用 id：' + r.ids.slice(0, 20).join('、'));
+/** 清单优先保留真实引用。超过本轮字符预算时附下一页偏移。 */
+function compactList(r, key, rows, meta = {}, total = rows.length, offset = 0, cap = 4000) {
+  const head = { ok: true, summary: shorten(r.summary, 180), warnings: r.warnings?.slice(0, 4).map(w => shorten(w, 130)) };
+  const shown = [];
+  let length = JSON.stringify({ ...head, data: { ...meta, [key]: [], total, offset, nextOffset: offset + rows.length } }).length;
+  for (const row of rows) {
+    const cost = JSON.stringify(row).length + 1;
+    if (shown.length && length + cost > cap) break;
+    shown.push(row);
+    length += cost;
   }
-  const s = parts.join('｜');
-  return s.length > max ? s.slice(0, max) + '…' : s;
+  const next = offset + shown.length;
+  return JSON.stringify({ ...head, data: { ...meta, [key]: shown, total, offset,
+    nextOffset: next < total ? next : undefined } });
 }
 
 /**
@@ -1510,36 +1582,57 @@ function failedFixText(r, max = 600) {
  */
 export function compactToolMessage(name, r) {
   try {
-    // 页面查询：模型最需要的是"这页有哪些控件、id 是什么、摆在哪"。
-    // 超过 1200 字就整包砍掉 → 模型看不到 id 只能瞎猜（线上那次报"没有控件 rect_标题条"就是这么来的），
-    // 所以这里专门压成"紧凑行"，放宽到 2400 字。
-    if (name === 'get_project' && r && r.ok && r.data && r.data.page && Array.isArray(r.data.page.widgets)) {
-      const pg = r.data.page;
-      // 整页读的返回值本身就是「紧凑行 + 属性值」，别再二次压：模型一次就能看到全页，
-      // 这里只做"上限保护"（6000 字 ≈ 一页 50 个控件的量），超了先丢属性值、再限行数。
-      const rowOf = (w, withProps) => {
-        const bits = [w.name || '', w.id, w.type, `${w.x},${w.y}`, `${w.w}x${w.h}`];
-        if (w.bindings && typeof w.bindings === 'object' && Object.keys(w.bindings).length) bits.push('v:' + JSON.stringify(slimData(w.bindings)).slice(0, 160));
-        if (w.actions?.length) bits.push('a:' + JSON.stringify(w.actions).slice(0, 360));
-        if (withProps) {
-          const pv = (w.props && typeof w.props === 'object' && !Array.isArray(w.props)) ? w.props : null;
-          if (pv && Object.keys(pv).length) bits.push('p:' + JSON.stringify(pv).slice(0, 400));
-          else if (Array.isArray(w.props) && w.props.length) bits.push('p:' + w.props.slice(0, 10).join('/'));
+    if (r?.ok && r.data) {
+      const d = r.data;
+      if (name === 'get_project' && d.widget) {
+        const w = d.widget;
+        const result = { ok: true, summary: r.summary, data: {
+          page: d.page, ownerPageId: d.ownerPageId, widget: w,
+        } };
+        const full = JSON.stringify(result);
+        if (full.length <= 4000) return full;
+        return JSON.stringify({ ...result, data: { ...result.data,
+          widget: { id: w.id, name: w.name, type: w.type, x: w.x, y: w.y, w: w.w, h: w.h,
+            actions: w.actions?.slice(0, 8), bindings: w.bindings, props: Object.keys(w.props || {}) },
+          note: '属性已精简为键名。' } });
+      }
+      if (name === 'get_project' && Array.isArray(d.page?.widgets)) {
+        const pg = d.page;
+        const meta = { pageId: pg.id, pageName: pg.name, baseIds: pg.baseIds, note: d.note };
+        const rows = pg.widgets.map(w => [
+          w.name || '', w.id, w.type, `${w.x},${w.y}`, `${w.w}x${w.h}`,
+          w.ownerPageId && 'owner:' + w.ownerPageId,
+          w.bindings && 'v:' + JSON.stringify(w.bindings).slice(0, 160),
+          w.actions?.length && 'a:' + JSON.stringify(w.actions).slice(0, 360),
+        ].filter(Boolean).join('|'));
+        const withProps = rows.map((row, i) => {
+          const props = pg.widgets[i].props;
+          return props ? row + '|p:' + JSON.stringify(props).slice(0, 360) : row;
+        });
+        const full = compactList(r, 'widgets', withProps, meta, pg.widgetCount, pg.offset, 6000);
+        if ((JSON.parse(full).data.nextOffset ?? Infinity) < pg.offset + rows.length) {
+          return compactList(r, 'widgets', rows, { ...meta, note: d.note || '属性已精简，完整值可按控件 ID 查询。' },
+            pg.widgetCount, pg.offset, 6000);
         }
-        return bits.filter(Boolean).join('|');
-      };
-      const pack = (list) => JSON.stringify({
-        ok: true,
-        summary: String(r.summary || ''),
-        data: { pageId: pg.id, pageName: pg.name, count: pg.widgetCount || pg.widgets.length, widgets: list },
-      });
-      const CAP = 6000;
-      let out = pack(pg.widgets.map(w => rowOf(w, true)));
-      if (out.length > CAP) out = pack(pg.widgets.map(w => rowOf(w, false)));
-      if (out.length > CAP) out = pack(pg.widgets.map(w => rowOf(w, false)).slice(0, 30));
-      if (out.length <= CAP) return out;
+        return full;
+      }
+      if (name === 'get_project' && d.project) {
+        const p = d.project;
+        return compactList(r, 'pages', p.pages, { project: p.name, canvas: p.canvas, currentPageId: p.currentPageId,
+          selected: p.selected, varCount: p.varCount ?? p.variables?.length, alarmCount: p.alarms, scriptCount: p.scriptCount ?? p.scripts?.length },
+          p.pageCount ?? p.pages.length, 0, 4000);
+      }
+      if (name === 'inspect_layout') {
+        return compactList(r, 'issues', d.issues || [], { pageId: d.pageId, canvas: d.canvas,
+          widgetCount: d.widgets?.length || 0 });
+      }
+      const key = LIST_KEYS[name];
+      if (key && Array.isArray(d[key])) return compactList(r, key, d[key], {}, d.total, d.offset);
+      if (!READ_TOOLS.has(name) && Array.isArray(d.widgets)) {
+        return compactList(r, 'widgets', d.widgets, { pageId: d.pageId }, d.widgets.length);
+      }
     }
-    // 控件目录是最大的一类：完整 def（每个属性的 label/options/defVal）没必要进历史，留键名+类型就够
+    // 目录的模型结果保留可操作的属性类型、选项和绑定键。
     if (name === 'get_widget_catalog' && r && r.ok && r.data) {
       const d = r.data;
       if (Array.isArray(d.widgets)) {
@@ -1547,18 +1640,13 @@ export function compactToolMessage(name, r) {
         return JSON.stringify({ ok: true, summary: String(r.summary || ''), data: { widgets: list } });
       }
       if (d.type) {
-        const props = Array.isArray(d.props)
-          ? d.props.map(p => (typeof p === 'string' ? p : p.key)).filter(Boolean)
-          : [];
-        const actions = Array.isArray(d.actions)
-          ? d.actions.map(a => (typeof a === 'string' ? a : a.type)).filter(Boolean)
-          : [];
-        const slim = JSON.stringify({
-          ok: true,
-          summary: String(r.summary || ''),
-          data: { type: d.type, title: d.title, w: d.w || d.defaultW, h: d.h || d.defaultH, props, actions },
+        const props = (d.props || []).map(p => ({
+          key: p.key, type: p.type, options: p.options?.slice(0, 12).map(option => option && typeof option === 'object' ? option.v : option),
+        }));
+        return compactList(r, 'props', props, {
+          type: d.type, title: d.title, w: d.defaultW, h: d.defaultH,
+          bindings: Object.keys(d.binding || {}), actions: d.actions,
         });
-        if (slim.length <= TOOL_MSG_MAX) return slim;
       }
     }
     const full = JSON.stringify(r);
@@ -1577,6 +1665,7 @@ export function compactToolMessage(name, r) {
       const shrink = () => {
         if (out.widgets && Array.isArray(out.widgets) && out.widgets.length > 12) out.widgets = out.widgets.slice(0, 12);
         if (out.variables && Array.isArray(out.variables) && out.variables.length > 20) out.variables = out.variables.slice(0, 20);
+        if (out.pages && Array.isArray(out.pages) && out.pages.length > 12) out.pages = out.pages.slice(0, 12);
         if (typeof out.hint === 'string' && out.hint.length > 900) out.hint = out.hint.slice(0, 900) + '…';
       };
       shrink();
@@ -1639,7 +1728,7 @@ function stableJson(value) {
 }
 
 function parseCall(call, round, index) {
-  const raw = typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments || {});
+  const raw = typeof call.arguments === 'string' ? (call.arguments.trim() || '{}') : JSON.stringify(call.arguments || {});
   let args = null;
   try {
     const parsed = JSON.parse(raw);
@@ -1685,12 +1774,9 @@ export function runAssistant({ text, mode = 'auto', attachments = [], handlers =
   const previous = turns.findLast(turn => turn.mode === 'project');
   const intent = scope === 'project' && previous && FOLLOW_UP.test(ask) && !topicsFor(ask).size
     ? previous.intent : ask;
-  const tools = scope === 'project' ? pickTools(intent) : [];
+  let tools = scope === 'project' ? pickTools(intent) : [];
   const allowed = new Set(tools.map(def => def.function.name));
-  const system = [
-    { role: 'system', content: scope === 'chat' ? CHAT_PROMPT : buildSystemPrompt(tools) },
-    ...(tools.length ? [{ role: 'system', content: '当前工程：' + projectBrief() }] : []),
-  ];
+  let instructions = tools.length ? buildSystemPrompt(tools) : CHAT_PROMPT;
   const user = { role: 'user', content: messageWithAttachments(ask, attachments) };
   let history = historyFor(scope);
 
@@ -1741,10 +1827,9 @@ export function runAssistant({ text, mode = 'auto', attachments = [], handlers =
       const cfg = aiClient.config || await aiClient.getConfig().catch(() => AI_DEFAULTS);
       const { budget_tokens: budget, max_rounds: maxBatches } = { ...AI_DEFAULTS, ...cfg };
       const seen = new Set();
+      const completedWrites = new Set();
       let readVersion = 0;
-      let repeats = 0;
-      let failures = 0;
-      let failedSignature = '';
+      let stalled = 0;
       const archiveBatch = () => {
         const old = batches.shift();
         toolChars -= old.chars;
@@ -1753,7 +1838,9 @@ export function runAssistant({ text, mode = 'auto', attachments = [], handlers =
         if (earlier.length > 4) earlier.shift();
       };
       const nextContext = () => [
-        ...system, ...history, user,
+        { role: 'system', content: instructions },
+        ...(tools.length ? [{ role: 'system', content: '当前工程：' + projectBrief() }] : []),
+        ...history, user,
         ...(earlier.length ? [{ role: 'assistant', content: '本次任务前面已处理：' + earlier.join('；') }] : []),
         ...(retriedContext && activity.length ? [{ role: 'assistant',
           content: '已执行的修改：' + activity.join('；') + '。请只继续未完成的部分。' }] : []),
@@ -1816,22 +1903,55 @@ export function runAssistant({ text, mode = 'auto', attachments = [], handlers =
         emit('onToolStart', calls);
         if (activeTurn !== ctl) return;
         const reads = [];
+        const requested = new Set();
         const results = calls.map(call => {
           let result;
+          const definition = TOOL_BY_NAME.get(call.name);
           const isRead = READ_TOOLS.has(call.name);
           const version = STABLE_READ_TOOLS.has(call.name) ? 0 : readVersion;
-          const signature = isRead && call.args ? stableJson([call.name, version, call.args]) : '';
-          if (!allowed.has(call.name)) result = badRes('当前任务没有开放此工具：' + call.name);
-          else if (!call.args) result = badRes('参数必须是合法的 JSON 对象');
-          else if (signature && seen.has(signature)) {
-            result = { ok: true, duplicate: true, summary: '已经执行过此查询，请使用前面的结果。需要新信息时缩小或调整查询范围。' };
+          const properties = definition?.function.parameters.properties || {};
+          let args = call.args && Object.fromEntries(Object.keys(properties)
+            .filter(key => Object.hasOwn(call.args, key)).map(key => [key, call.args[key]]));
+          if (args && Object.hasOwn(properties, 'page') && (args.page || !isRead)) {
+            const pg = findPage(args.page);
+            if (pg) args.page = pg.id;
+          }
+          if (call.name === 'get_project' && args && !args.page && !args.widgetId) args = {};
+          const creates = CREATE_TOOLS.has(call.name);
+          const signature = args ? stableJson([call.name, isRead ? version : undefined, args]) : '';
+          if (!call.args) {
+            result = badRes('参数必须是 JSON 对象。', { hint: '按当前提供的工具参数重新调用。' });
+          } else if (!definition) {
+            result = badRes('没有此工具：' + call.name, { hint: '使用已提供的工具，或用 load_tools 补充需要的类别。' });
+          } else if (!allowed.has(call.name)) {
+            const group = TOOL_GROUPS.find(item => item.names.includes(call.name));
+            if (group) {
+              group.names.forEach(name => requested.add(name));
+              result = okRes('下一轮可用：' + call.name + '。本轮未执行，请按参数定义调用。');
+            } else result = badRes('当前不可用：' + call.name);
+          } else if (call.name === 'load_tools') {
+            const loaded = runTool(call.name, call.args);
+            if (loaded.ok) {
+              const names = loaded.data.tools.filter(name => !allowed.has(name));
+              names.forEach(name => requested.add(name));
+              result = names.length ? okRes('已开放，下轮可调用：' + names.join('、'), { tools: names })
+                : { ok: true, duplicate: true, summary: '这些工具已开放，请直接使用。' };
+            } else result = loaded;
+          } else if (isRead && signature && seen.has(signature)) {
+            result = { ok: true, duplicate: true, summary: '已查询，请使用前面的结果。需要其他对象时调整 query 或 offset。' };
+          } else if (creates && signature && completedWrites.has(signature)) {
+            result = { ok: true, duplicate: true, summary: '同一操作已执行，请继续本任务中未完成的部分。' };
+          } else if (!isRead && !/__probe(?:_\d+)?__/i.test(ask)
+              && (isProbe(call.args.name) || call.args.items?.some?.(item => isProbe(item?.name)))) {
+            result = badRes('已跳过临时试探。', { hint: '用 get_widget_catalog 查询控件定义；创建时请填写实际名称。' });
           } else {
             result = runTool(call.name, call.args);
-            if (result.ok && signature) {
+            if (result.ok && signature && isRead) {
               seen.add(signature);
               reads.push(signature);
             }
             if (result.ok && !isRead) {
+              if (creates && signature) completedWrites.add(signature);
               readVersion++;
               activity.push(shorten(result.summary || call.name, 120));
               if (activity.length > 6) activity.shift();
@@ -1839,22 +1959,24 @@ export function runAssistant({ text, mode = 'auto', attachments = [], handlers =
           }
           return { id: call.id, name: call.name, result, duplicate: !!result.duplicate };
         });
+        if (requested.size) {
+          requested.forEach(name => allowed.add(name));
+          tools = TOOL_DEFS.filter(def => allowed.has(def.function.name));
+          instructions = buildSystemPrompt(tools);
+        }
         emit('onToolEnd', results);
         if (activeTurn !== ctl) return;
 
-        repeats = results.every(r => r.duplicate) ? repeats + 1 : 0;
-        if (repeats >= ROUND_STOP) {
-          finish('onError', `连续 ${repeats} 轮都在重复查同一批内容，已停止。可在设置里将「思考过程」改为「交给模型（auto）」，或指定要处理的页面和控件。`, 'tool');
-          return;
-        }
-        const failed = results.find(r => !r.result.ok);
-        const error = failed?.result.error || '';
-        const sig = error.replace(/「[^」]*」|[\da-f]{6,}|\d+/gi, '#');
-        failures = sig ? (sig === failedSignature ? failures + 1 : 1) : 0;
-        failedSignature = sig;
-        if (failures >= ROUND_STOP) {
-          const fix = failedFixText(failed.result);
-          finish('onError', `连续 ${failures} 次工具调用都失败了。\n${error}${fix ? '\n' + fix : ''}\n可换个说法，或指定要处理的页面和控件。`, 'tool');
+        stalled = results.some(row => row.result.ok && !row.duplicate) ? 0 : stalled + 1;
+        if (stalled >= ROUND_STOP) {
+          const failure = results.find(row => !row.result.ok)?.result;
+          const reason = failure ? shorten(failure.error, 190) : '模型反复请求相同的查询或操作。';
+          const hint = failure?.hint ? shorten(failure.hint, 190) : '可以在画布选中目标，或指定准确的页面或控件名称。';
+          reply = '';
+          const progress = activity.length ? '，已完成的改动已保留' : '';
+          finish('onError', `工具连续 ${stalled} 轮没有进展，已停止${progress}。
+${reason}
+${hint}`, 'tool');
           return;
         }
         if (maxBatches > 0 && round >= maxBatches) {

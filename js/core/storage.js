@@ -1,24 +1,112 @@
 /**
  * storage.js — 工程持久化
- *   1. localStorage 自动保存（防丢）
+ *   1. IndexedDB 自动保存（防丢）
  *   2. 保存/打开 .json 文件（跨机器交付）
  *   3. 新建/打开工程前先把当前工程备份一份，误操作能找回来
  *   4. 交给 server.js 调用：保存到 Python 后端
  */
 import { bus } from './eventBus.js';
 import { project, LS_KEY } from './project.js';
-import { debounce } from './utils.js';
+import { debounce, statusNote } from './utils.js';
 import { inDesktopShell, saveTextFile } from './csv.js';
 
 /** 新建/打开工程前的那一份（「恢复上一个工程」用） */
 const BACKUP_KEY = 'hmi-designer-prev-project-v1';
+const DB_NAME = 'hmi-designer';
+const STORE_NAME = 'projects';
+const LIMIT_MB = 20;
+const MB = 1024 * 1024;
+let db = null;
+let cachedBackup = null;
+let pendingBackup = null;
+let loadFailed = false;
+
+function openCache() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(STORE_NAME);
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const connection = req.result;
+      connection.onversionchange = () => {
+        connection.close();
+        if (db === connection) db = null;
+      };
+      resolve(connection);
+    };
+  });
+}
+
+function transactionDone(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error || new Error('浏览器存储事务已中止'));
+  });
+}
+
+function projectRecord(data, json = JSON.stringify(data), at = Date.now()) {
+  const blob = new Blob([json], { type: 'application/json' });
+  if (blob.size > LIMIT_MB * MB) throw new RangeError('工程超过 ' + LIMIT_MB + ' MB');
+  return {
+    blob, at,
+    info: { name: data.meta?.name || '未命名', pages: data.pages.length, vars: (data.variables || []).length },
+  };
+}
+
+function readLegacy(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    const data = JSON.parse(raw || 'null');
+    return Array.isArray(data?.pages) && data.pages.length ? { raw, data } : null;
+  } catch { return null; }
+}
+
+// 同一事务里检查空槽并迁移。只有事务完成后才清理原值，其他标签页的迁移也不会覆盖新档。
+async function readCache(legacy) {
+  const tx = db.transaction(STORE_NAME, legacy.size ? 'readwrite' : 'readonly');
+  const done = transactionDone(tx);
+  const store = tx.objectStore(STORE_NAME);
+  const records = new Map();
+  const migratedKeys = [];
+  for (const key of [LS_KEY, BACKUP_KEY]) {
+    const req = store.get(key);
+    req.onsuccess = () => {
+      const old = legacy.get(key);
+      const record = req.result;
+      if (record) records.set(key, record);
+      else if (old) {
+        const migrated = projectRecord(old.data, old.raw, 0);
+        store.put(migrated, key);
+        records.set(key, migrated);
+        migratedKeys.push(key);
+      }
+    };
+  }
+  await done;
+  for (const key of migratedKeys) {
+    const { raw } = legacy.get(key);
+    try { if (localStorage.getItem(key) === raw) localStorage.removeItem(key); } catch { /* 保留旧档 */ }
+  }
+  return records;
+}
+
+function putCache(entries) {
+  if (!db || loadFailed) throw new Error('浏览器存储不可用');
+  const tx = db.transaction(STORE_NAME, 'readwrite');
+  const done = transactionDone(tx);
+  const store = tx.objectStore(STORE_NAME);
+  for (const [key, record] of entries) store.put(record, key);
+  // 刷新、隐藏或关闭页面时也可以立即提交。
+  tx.commit?.();
+  return done;
+}
 
 /* ── 「保存」写回同一个文件（File System Access API） ──────────────
    浏览器下载是没法覆盖原文件的（同名会变成「名字 (1).json」），所以：
      · 支持 showSaveFilePicker（Chrome/Edge + http://127.0.0.1 或 https）：
        「保存」写回上次打开/另存为的那个文件，只有「另存为」才另选文件；
-     · 不支持（Firefox / 用局域网 IP 访问 / file:// 直开）：退回下载，
-       并且提示用户这次是"下载了一份"，不会假装是覆盖。
+     · 浏览器没有文件选择器（例如普通 HTTP 远程访问）：保存到浏览器工程缓存，
+       需要 .LE 文件时走单独的下载入口。
      · **桌面窗口（PyWebView / exe）**：没有 File System Access 的句柄可用，
        改由 Python 那边弹原生「另存为」（跟导出同一套），并把**完整路径**记下来 ——
        之后「保存」就按这个路径写回（见 desktopPath）。 */
@@ -54,71 +142,99 @@ async function writeHandle(h) {
   await w.close();
 }
 
-/** 立刻把当前工程写进本地缓存（状态栏那句「已自动保存 …」就是它） */
-function writeCache() {
+let dirty = false;
+let lastSaveAt = 0;
+let lastBytes = 0;
+let saveSeq = 0;
+let restoring = false;
+
+function paintSave(record) {
+  lastSaveAt = record.at;
+  lastBytes = record.blob.size;
+  const t = new Date(record.at).toLocaleTimeString('zh-CN', { hour12: false });
+  const el = document.getElementById('stSave');
+  if (el) el.textContent = `已自动保存 ${t}（${(lastBytes / MB).toFixed(1)}MB）`;
+}
+
+function saveError(error) {
+  const reason = error instanceof RangeError ? `工程超过 ${LIMIT_MB} MB`
+    : error?.name === 'QuotaExceededError' ? '浏览器存储空间不足' : '浏览器存储不可用';
+  const el = document.getElementById('stSave');
+  if (el) el.textContent = `自动保存失败：${reason}，请保存 .LE 工程文件`;
+  console.warn('[storage]', error);
+}
+
+/** 防抖期间离开页面时，直接创建和提交事务。 */
+async function writeCache() {
+  if (restoring) return false;
+  const seq = ++saveSeq;
+  dirty = false;
   try {
-    const json = JSON.stringify(project.data);
-    localStorage.setItem(LS_KEY, json);
-    const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-    lastSaveAt = Date.now();
-    lastBytes = json.length;
-    // 内嵌图片是 base64，工程一大就容易撞 localStorage 5MB 上限 → 明确提示别以为存上了
-    const mb = (json.length / 1048576).toFixed(1);
-    const el = document.getElementById('stSave');
-    if (el) el.textContent = `已自动保存 ${t}（${mb}MB）`;
+    const record = projectRecord(project.data);
+    await putCache([[LS_KEY, record]]);
+    if (seq === saveSeq) paintSave(record);
     return true;
   } catch (e) {
-    const el = document.getElementById('stSave');
-    if (el) el.textContent = '自动保存失败：浏览器存储已满，请导出工程 JSON';
-    console.error('[storage]', e);
+    if (seq === saveSeq) saveError(e);
     return false;
   }
 }
 
-const autoSave = debounce(writeCache, 800);
-
-/** 有改动还没落盘（防抖 800ms 还没到）。关窗口/刷新前用它决定要不要抢写一次 */
-let dirty = false;
+const autoSave = debounce(() => { if (dirty) writeCache(); }, 800);
 function markDirty() { dirty = true; autoSave(); }
 
-/** 上次自动保存的时间/体积（状态栏那句「已自动保存 …」点开看详情用） */
-let lastSaveAt = 0;
-let lastBytes = 0;
-
 export const storage = {
+  async load() {
+    const legacy = new Map();
+    for (const key of [LS_KEY, BACKUP_KEY]) {
+      const old = readLegacy(key);
+      if (old) legacy.set(key, old);
+    }
+    try {
+      db ||= await openCache();
+      const records = await readCache(legacy);
+      cachedBackup = records.get(BACKUP_KEY) || null;
+      const active = records.get(LS_KEY);
+      const data = active ? JSON.parse(await active.blob.text()) : null;
+      lastBytes = active?.blob.size || 0;
+      lastSaveAt = active?.at || 0;
+      loadFailed = false;
+      return data;
+    } catch (e) {
+      loadFailed = true;
+      console.warn('[storage] 读取本机工程失败', e);
+      const backup = legacy.get(BACKUP_KEY);
+      cachedBackup = backup ? projectRecord(backup.data, backup.raw, 0) : null;
+      return legacy.get(LS_KEY)?.data || null;
+    }
+  },
+
   init() {
-    bus.on('project:changed', markDirty);
+    if (loadFailed) saveError(new Error('读取本机工程失败'));
+    // 切页只变更编辑视图，无需重新序列化整份工程。
+    bus.on('project:changed', change => { if (!change?.viewOnly) markDirty(); });
     bus.on('mode:changed', ({ mode }) => { if (mode === 'edit') markDirty(); });
-    // 防抖那 800ms 还没到就刷新 / 关窗口（现场最常见的动作：拖完面板顺手按 F5）
-    // → 走之前把改动写下去。不补这一步，那一下改动就白做了
-    // （以前面板布局是同步写 localStorage 的，所以只有它会丢；现在布局也在工程数据里）
-    const flushOnLeave = () => { if (dirty) { dirty = false; writeCache(); } };
+    const flushOnLeave = () => { if (dirty) this.cacheNow(); };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushOnLeave();
+    });
     window.addEventListener('pagehide', flushOnLeave);
     window.addEventListener('beforeunload', flushOnLeave);
   },
 
-  /** 立刻写一份本地缓存（不等 800ms 防抖）：
-   *  启动时「从服务器自动读回来」的那份要当场落进浏览器，免得后端一断线手里什么都没有 */
-  cacheNow() { dirty = false; return writeCache(); },
+  /** 启动时从服务器读回工程后直接缓存。 */
+  cacheNow() { autoSave.cancel(); return writeCache(); },
 
-  /**
-   * 自动保存到底存在哪（状态栏那句「已自动保存…」点开就是这些）。
-   * 一句话：**存在这台设备的浏览器里**（localStorage 的站点数据），不是文件、也不在服务器上；
-   * 换浏览器 / 换端口 / 换 IP 访问都是各自一份。
-   */
   saveInfo() {
-    let bytes = lastBytes;
-    try { bytes = (localStorage.getItem(LS_KEY) || '').length || bytes; } catch { /* 忽略 */ }
-    const backup = this.backupInfo();
     return {
-      origin: (typeof location !== 'undefined' ? location.origin : ''),
+      origin: location.origin,
       key: LS_KEY,
-      bytes,
-      mb: (bytes / 1048576).toFixed(2),
-      limitMb: 5,
+      mb: (lastBytes / MB).toFixed(2),
+      bytes: lastBytes,
+      limitMb: LIMIT_MB,
       lastAt: lastSaveAt,
       backupKey: BACKUP_KEY,
-      backup,
+      backup: this.backupInfo(),
     };
   },
 
@@ -143,8 +259,8 @@ export const storage = {
   forgetFile() { fileHandle = null; desktopPath = ''; },
 
   /**
-   * 保存：有当前文件就写回它；没有（新工程/不支持）就当「另存为」。
-   * @returns {Promise<{name:string, inPlace?:boolean, download?:boolean, cancelled?:boolean}>}
+   * 有当前文件就写回它。有文件选择器时可选择新文件，否则保存到浏览器工程缓存。
+   * @returns {Promise<{name:string, inPlace?:boolean, cached?:boolean, download?:boolean, cancelled?:boolean} | null>}
    */
   async save() {
     if (fileHandle) {
@@ -162,7 +278,9 @@ export const storage = {
       if (r.cancelled) return { cancelled: true };
       desktopPath = '';             // 写不回去了 → 退回「另存为」
     }
-    return this.saveAs();
+    if (this.canSaveInPlace()) return this.saveAs();
+    const name = project.data?.meta?.name || '未命名工程';
+    return await this.cacheNow() ? { name, cached: true } : null;
   },
 
   /**
@@ -204,37 +322,54 @@ export const storage = {
 
   /* ── 换工程时的「后悔药」：新建/打开都会先把当前工程备份一份 ── */
   backupCurrent() {
-    try {
-      localStorage.setItem(BACKUP_KEY, JSON.stringify(project.data));
-      return true;
-    } catch (e) {
-      console.warn('[storage] 备份上一个工程失败（可能存储已满）', e);
-      return false;
-    }
+    pendingBackup = (async () => {
+      try {
+        const record = projectRecord(project.data);
+        await putCache([[BACKUP_KEY, record]]);
+        cachedBackup = record;
+      } catch (e) {
+        console.warn('[storage] 备份上一个工程失败', e);
+        statusNote('上一份工程备份失败，请检查工程大小及浏览器存储空间。');
+      }
+    })();
+    return pendingBackup;
   },
-  /** 备份的概况（没有备份返回 null） */
-  backupInfo() {
-    try {
-      const d = JSON.parse(localStorage.getItem(BACKUP_KEY) || 'null');
-      if (!d || !Array.isArray(d.pages)) return null;
-      return { name: d.meta?.name || '未命名', pages: d.pages.length, vars: (d.variables || []).length };
-    } catch { return null; }
-  },
+  backupInfo() { return cachedBackup?.info || null; },
   hasBackup() { return !!this.backupInfo(); },
-  /** 恢复上一个被替换掉的工程（恢复前也把当前这份备份，来回切不丢） */
-  restoreBackup() {
-    let data = null;
-    try { data = JSON.parse(localStorage.getItem(BACKUP_KEY) || 'null'); } catch { data = null; }
-    if (!data || !Array.isArray(data.pages)) return null;
-    this.backupCurrent();
+
+  /** 在同一事务中交换当前工程和上一份备份。 */
+  async restoreBackup() {
+    await pendingBackup;
+    if (!cachedBackup || restoring) return null;
+    const record = cachedBackup;
+    const data = JSON.parse(await record.blob.text());
+    if (restoring || cachedBackup !== record) throw new Error('备份已变更，请重试');
+    if (data.meta) delete data.meta.autoSeed;
+    const backup = projectRecord(project.data);
+    const active = projectRecord(data);
+    const seq = ++saveSeq;
+    autoSave.cancel();
+    dirty = false;
+    restoring = true;
+    try {
+      await putCache([[LS_KEY, active], [BACKUP_KEY, backup]]);
+    } catch (e) {
+      markDirty();
+      throw e;
+    } finally {
+      restoring = false;
+    }
+    cachedBackup = backup;
+    this.forgetFile();
     project.replaceData(data);
     project.commit('恢复上一个工程');
+    if (seq === saveSeq) paintSave(active);
     return data;
   },
 
   /**
    * 替换整个工程（新建 / 打开都走这里）：**先备份当前工程**再换，
-   * 不然新建一个空工程就把原来那份覆盖没了（localStorage 也被自动保存刷掉）。
+   * 以便之后恢复。
    * @param {{backup?:boolean}} [opts] backup:false = 别备份（当前这份只是"没动过的默认演示工程"时，
    *   存下来只会把「恢复上一个工程」里真正有用的那份顶掉）
    */

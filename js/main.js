@@ -39,7 +39,7 @@ let RUN_ONLY = window.__HMI_RUN_ONLY__ === true;
 if (RUN_ONLY) document.body.classList.add('run-only');
 
 /* ── 启动序列 ── */
-project.load();
+project.load(await storage.load());
 
 /* ★ V2：先问一句「我是谁」再决定这一页是编辑器还是运行页。
  *
@@ -71,7 +71,7 @@ if (!RUN_ONLY) {
 
 /**
  * 本机浏览器里没有工程（客户机/PyWebView **每次打开都是新的浏览器 profile**，
- * localStorage 是空的；也可能是清了站点数据、换了台机器）→ 启动时自动把
+ * 本地缓存是空的；也可能是清了站点数据、换了台机器）→ 启动时自动把
  * 「存到服务器」那份读回来，别让现场对着一个演示工程发懵（以为工程丢了）。
  *
  * ⚠ 只在**本地确实没有工程**（或现在这份还是没动过的默认演示工程）时才动，
@@ -90,7 +90,7 @@ async function pullServerProjectIfNeeded() {
   // 真正有用的那份顶掉）；本地有真东西才留备份
   const backup = project.data?.meta?.autoSeed !== true;
   storage.replaceProject(data, '自动读回服务器工程', { backup });
-  storage.cacheNow();                                  // 当场落进浏览器缓存，别等防抖
+  await storage.cacheNow();                             // 等缓存事务提交
   console.log(`[boot] 本机没有工程 → 已自动从服务器读回「${name}」`);
   statusNote(`本机浏览器里没有工程，已自动从服务器读回「${name}」`, 12000);
   return true;
@@ -101,13 +101,27 @@ if (!RUN_ONLY) await pullServerProjectIfNeeded();
 // ⚠ **面板布局不进撤销栈**：布局跟着工程存（project.data.layout），但它不是"编辑内容"——
 //   如果不排掉，Ctrl+Z 会把面板位置也一起退回去（摆一下面板再撤销，面板自己跳走，很莫名）。
 //   所以快照里去掉 layout，恢复时再把当前布局接回去。
+let historyVariables = null;
 history.init({
-  get: () => JSON.stringify(project.data, (k, v) => (k === 'layout' ? undefined : v)),
-  set: json => {
-    const data = JSON.parse(json);
+  get: (opts) => {
+    const { layout, variables, ...data } = project.data;
+    // 普通控件编辑复用变量表快照，避免每步撤销都复制数万条变量。
+    if (opts.variables !== false || historyVariables?.source !== variables) {
+      historyVariables = { source: variables, json: JSON.stringify(variables) };
+    }
+    return { json: JSON.stringify(data), variables: historyVariables.json };
+  },
+  set: (snapshot) => {
+    const data = JSON.parse(snapshot.json);
+    data.variables = JSON.parse(snapshot.variables);
     data.layout = project.data?.layout;
     project.replaceData(data, { fromHistory: true });
+    historyVariables = { source: project.variables(), json: snapshot.variables };
   },
+});
+// 有些导入/批量流程会先修改变量表并广播，再提交撤销快照。
+bus.on('project:changed', change => {
+  if (change?.variables !== false) historyVariables = null;
 });
 history.push('初始状态');
 
@@ -118,11 +132,11 @@ varStore.resetFrom(project.variables());
 // ⚠ 表里**没有**的名字更简单：那是脚本的临时量（`_lenAcc` 这种），
 //   既不发给设备、也不发后端，只活在本地 —— 见下面的 isDeclaredVar 与 varstore.push()。
 varStore.isInternalVar = (name) => {
-  const v = project.variables().find(x => x.name === name);
+  const v = project.getVariable(name);
   return !!v && !String(v.address || '').trim();
 };
 // 「这个名字在变量表里吗」——不在 = 脚本临时量：写它一个请求都不发（别弹「未在变量表声明」）
-varStore.isDeclaredVar = (name) => project.variables().some(x => x.name === name);
+varStore.isDeclaredVar = name => !!project.getVariable(name);
 
 /* 各模块依次初始化。
    ⚠️ 每个都单独 try/catch：某个模块因为 DOM 不匹配（例如浏览器缓存了旧页面）、
@@ -136,16 +150,8 @@ if (RUN_ONLY) {
   rtMod = await import('./runtime/runtime.js');
   trendMod = await import('./runtime/trend.js');
   clockMod = await import('./widgets/clock.js');
-  const ctx = await import('./core/contextMenu.js');
   MODULES = [
     ['runtime', rtMod.initRuntime],
-    ['contextMenu', () => {
-      ctx.initContextMenu();
-      ctx.registerContextMenu(t => rtMod.isRunning() && !!t.closest('#runtimeRoot'), () => [
-        { label: '配方管理…', key: 'Ctrl+Shift+M', onClick: rtMod.openRuntimeRecipeManager },
-        { label: '进入编辑器…', key: 'F8', onClick: rtMod.enterEditorFromRuntime },
-      ]);
-    }],
     ['trend', trendMod.initTrend],          // 波形抓取（采样 + 逐帧绘制）
     ['clock', clockMod.startClockTicker],   // 时钟控件走时
   ];
@@ -272,10 +278,11 @@ if (!RUN_ONLY) {
 }
 
 if (RUN_ONLY) {
-  /* 客户机流程：工程从**服务器**读（这台机器的浏览器里没有 localStorage 工程），
+  /* 客户机流程：工程从**服务器**读（这台机器的浏览器里可能没有缓存工程），
      读完直接进运行态。 */
-  (async () => {
+  await (async () => {
     let loaded = false;
+    let serverReadFailed = false;
     try {
       // ★ V2：走长连接读工程（以前是 fetch('/api/project')）—— HTTP 接口已经全删了
       const data = await backend.loadProject();
@@ -285,6 +292,7 @@ if (RUN_ONLY) {
         document.title = `${data?.meta?.name || 'HMI'} · 运行`;
       }
     } catch (e) {
+      serverReadFailed = true;
       noteErr('[run] 读服务器工程失败：' + (e && e.message));
     }
     if (!loaded) {
@@ -295,8 +303,10 @@ if (RUN_ONLY) {
            就是内置演示工程），就**先进运行态**，角上常显一句说明告诉管理员下一步。 */
       const usable = Array.isArray(project.data?.pages) && project.data.pages.length > 0;
       if (usable) {
-        showRunNotice('<b>演示画面</b>（服务器上还没有工程）'
-          + '<br>管理员：<b>Ctrl+Shift+E</b> 登录 → 「工程 ▾ → 存到服务器」，客户机刷新即为正式画面');
+        showRunNotice(serverReadFailed
+          ? '暂时无法读取服务器工程，正在显示本机画面。'
+          : '<b>演示画面</b>（服务器上还没有工程）'
+            + '<br>管理员：<b>Ctrl+Shift+E</b> 登录 → 「工程 ▾ → 存到服务器」，客户机刷新即为正式画面');
         await import('./runtime/runtime.js').then(m => m.enterRun());
         return;
       }

@@ -411,11 +411,15 @@ table.vartbl th:nth-child(2), table.vartbl td:nth-child(2) { width: auto; min-wi
 table.vartbl th:nth-child(3), table.vartbl td:nth-child(3) { width: 68px; }
 /* 第 4 列（地址）不设宽度：吃掉剩余空间 */
 table.vartbl th:nth-child(5), table.vartbl td:nth-child(5) { width: 30px; }   /* 保持（勾选框） */
-/* 地址格：地址 +（灰字占几个字 / 字符串长度框）并排；地址输入框允许缩到很小 */
-table.vartbl td.vt-addr { display: flex; align-items: center; gap: 3px; }
-table.vartbl td.vt-addr input[data-k="address"] { flex: 1 1 auto; min-width: 0; }
-table.vartbl td.vt-addr .vt-len { flex: none; width: 38px; min-width: 0; }
-table.vartbl td.vt-addr .vt-auto { flex: none; }
+/* flex 放在地址格内部，保留 td 的表格布局。数值、字长和状态提示共享一行。 */
+.vartbl .vt-addr-fields {
+  display: flex; align-items: center; gap: 3px; height: 24px; min-width: 0;
+  overflow: hidden; white-space: nowrap;
+}
+.vartbl .vt-addr-fields .addr-prefix { flex: 0 1 auto; min-width: 0; }
+.vartbl .vt-addr-fields input[data-k="address"] { flex: 1 1 0; min-width: 20px; }
+.vartbl .vt-addr-fields .vt-len { flex: none; width: 38px; max-width: 35%; min-width: 0; }
+.vartbl .vt-addr-fields .vt-auto { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* 「保持」列：居中一个小勾选框（只有内部变量能勾，有地址的行是禁用的灰勾） */
 table.vartbl .vt-keep { text-align: center; padding: 0; }
 table.vartbl .vt-keep input { width: 13px; height: 13px; accent-color: #7c3aed; cursor: pointer; }
@@ -545,6 +549,9 @@ table.vt th { z-index: 4; will-change: transform; top: -11px; }
 .var-filter-row { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
 #varFilterRow { position: sticky; top: -10px; z-index: 6; background: var(--panel); will-change: transform; }
 #varTable table.vartbl th { top: 15px; }
+/* 虚拟列表的普通行与分组行使用同一行高，换窗口时浏览器无需重新锚定滚动位置。 */
+#panel-vars .panel-body { overflow-anchor: none; }
+#varRows > tr[data-vrow] { height: var(--var-row-height); }
 
 /* 列边框线（现场要求：列与列之间要画线）──
    原来只有横线（每行一条），列多的时候"这一格到哪儿结束"看不出来（尤其拖列宽时）。
@@ -954,6 +961,9 @@ table.vt .al-text .al-flag { color: var(--warn, #d97706); margin-right: 3px; }
 }
 
 /* 控件清单（对象导航） */
+#widgetList { --wl-row-height: 35px; }
+#wlRows { display: flow-root; }
+#panel-list .panel-body { overflow-anchor: none; }
 #listPageSel { width: 100%; }
 /* 页面下拉 + 「隐藏名称」按钮同一行（见 index.html 的说明：这按钮必须在内容区里才点得着）
    **吸顶**：清单几百行时，滚下去照样能换页 / 切「底」/ 切「Aa」——
@@ -971,8 +981,9 @@ table.vt .al-text .al-flag { color: var(--warn, #d97706); margin-right: 3px; }
 .list-tools .tb-btn { flex: none; }
 .wl-item {
   display: flex; align-items: center; gap: 6px; padding: 5px 8px; margin-bottom: 4px;
+  box-sizing: border-box; height: calc(var(--wl-row-height) - 4px);
   border: 1px solid var(--border); border-radius: var(--radius);
-  cursor: pointer; background: #fff; font-size: 12px; transition: .12s;
+  cursor: pointer; background: #fff; font-size: 12px; transition: background-color .12s, border-color .12s;
 }
 .wl-item:hover { border-color: var(--primary); background: #f0f6ff; }
 .wl-item.active {

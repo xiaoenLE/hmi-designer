@@ -8,9 +8,9 @@ import { bus } from './eventBus.js';
 
 const MAX = 60;
 const MERGE_MS = 800;   // 同标签快照的合并窗口
-let undoStack = [];   // [{ label, json, t }]
+let undoStack = [];   // [{ label, snapshot, t }]
 let redoStack = [];
-let hooks = null;     // { get:()=>json, set:(json)=>void }
+let hooks = null;     // { get:(opts)=>snapshot, set:(snapshot)=>void }
 
 export const history = {
   init(h) { hooks = h; },
@@ -27,13 +27,13 @@ export const history = {
     const now = Date.now();
     const top = undoStack[undoStack.length - 1];
     if (opts.merge && top && top.label === label && now - (top.t || 0) < MERGE_MS) {
-      top.json = hooks.get();
+      top.snapshot = hooks.get(opts);
       top.t = now;
       redoStack = [];
       this._notify();
       return;
     }
-    undoStack.push({ label, json: hooks.get(), t: now });
+    undoStack.push({ label, snapshot: hooks.get(opts), t: now });
     if (undoStack.length > MAX) undoStack.shift();
     redoStack = [];
     this._notify();
@@ -43,7 +43,7 @@ export const history = {
     if (!hooks || undoStack.length <= 1) return;   // 栈底保留初始基线
     const snap = undoStack.pop();
     redoStack.push(snap);
-    hooks.set(undoStack[undoStack.length - 1].json); // 恢复新栈顶
+    hooks.set(undoStack[undoStack.length - 1].snapshot); // 恢复新栈顶
     this._notify();
   },
 
@@ -51,7 +51,7 @@ export const history = {
     if (!hooks || !redoStack.length) return;
     const snap = redoStack.pop();
     undoStack.push(snap);
-    hooks.set(snap.json);
+    hooks.set(snap.snapshot);
     this._notify();
   },
 
